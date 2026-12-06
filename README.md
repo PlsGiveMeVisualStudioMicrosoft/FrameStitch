@@ -40,8 +40,8 @@ Made for gameplay recordings from OBS (H.264, HEVC and AV1) and camera footage
 
 ## Install (Windows 10/11, 64-bit)
 
-1. Download `FrameStitch-win64.zip` from
-   [Releases](https://github.com/PlsGiveMeVisualStudioMicrosoft/FrameStitch/releases),
+1. Download `FrameStitch-win64-<version>.zip` from the
+   [latest release](https://github.com/PlsGiveMeVisualStudioMicrosoft/FrameStitch/releases/latest),
    or build it yourself (see [Build from source](#build-from-source)).
 2. Unzip it anywhere (e.g. `C:\Tools\FrameStitch`) and run `FrameStitch.exe`. The app
    isn't code-signed, so SmartScreen may warn: click **More info → Run anyway**.
