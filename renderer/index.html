@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; media-src file: blob:;">
+  <title>FrameStitch</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="toolbar">
+    <div class="brand"><span class="logo"></span>FrameStitch</div>
+    <button class="tb" data-cmd="import" title="Add videos (Ctrl+I)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>Add media</span></button>
+    <button class="tb" data-cmd="open" title="Open project (Ctrl+O)"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z"/></svg><span>Open</span></button>
+    <button class="tb" data-cmd="save" title="Save project (Ctrl+S)"><svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6"/></svg><span>Save</span></button>
+    <div class="sep"></div>
+    <button class="tb icon" data-cmd="undo" title="Undo (Ctrl+Z)"><svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+    <button class="tb icon" data-cmd="redo" title="Redo (Ctrl+Shift+Z)"><svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/></svg></button>
+    <div class="sep"></div>
+    <button class="tb" data-cmd="split" title="Split at playhead (Ctrl+D)"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12"/></svg><span>Split</span></button>
+    <button class="tb" data-cmd="unlink" title="Unlink the audio of the selected video clip so it can be edited on its own (Ctrl+Alt+L)"><svg viewBox="0 0 24 24"><path d="M9 15l-2 2a3 3 0 0 1-4-4l3-3a3 3 0 0 1 4 0M15 9l2-2a3 3 0 0 1 4 4l-3 3a3 3 0 0 1-4 0M4 4l16 16"/></svg><span>Unlink</span></button>
+    <button class="tb" data-cmd="rippleDelete" title="Ripple delete selection or In/Out range (Delete)"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg><span>Delete</span></button>
+    <button class="tb toggle" id="btn-snap" data-cmd="toggleSnap" title="Snapping (N)"><svg viewBox="0 0 24 24"><path d="M6 3v8a6 6 0 0 0 12 0V3h-4v8a2 2 0 0 1-4 0V3zM6 7h4M14 7h4"/></svg><span>Snap</span></button>
+    <div class="sep"></div>
+    <button class="tb" data-cmd="addTitle" title="Add a title at the playhead (T)"><svg viewBox="0 0 24 24"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg><span>Title</span></button>
+    <button class="tb" data-cmd="addTransition" title="Add a transition at the nearest cut (Ctrl+T)"><svg viewBox="0 0 24 24"><path d="M3 5h8v14H3zM13 5h8v14h-8z"/><path d="M8 19 16 5"/></svg><span>Transition</span></button>
+    <div class="sep"></div>
+    <button class="tb" data-cmd="scan" title="Find loading screens (Ctrl+L)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><span>Find loading screens</span></button>
+    <div class="grow"></div>
+    <button class="tb icon" data-cmd="help" title="Keyboard shortcuts (F1)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17.5v.01"/></svg></button>
+    <button class="tb primary" data-cmd="export" title="Export video (Ctrl+E)"><svg viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M5 14v6h14v-6"/></svg><span>Export</span></button>
+  </header>
+
+  <main id="top">
+    <aside id="bin" class="panel">
+      <div class="panel-head"><span>Media</span><button class="mini" data-cmd="import" title="Add videos">+ Add</button></div>
+      <div id="bin-list" class="panel-body"></div>
+    </aside>
+
+    <section id="viewer">
+      <div id="screen">
+        <video id="deckA" preload="auto" playsinline></video>
+        <video id="deckB" preload="auto" playsinline></video>
+        <div id="fx-dim"></div>
+        <canvas id="title-layer"></canvas>
+        <div id="screen-msg"></div>
+        <div id="drop-hint">
+          <div class="drop-icon"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M4 19h16"/></svg></div>
+          <div class="drop-title">Drop gameplay videos here</div>
+          <div class="drop-sub">Multiple files are added in name order, one after another.</div>
+          <button class="btn" data-cmd="import">Browse…</button>
+        </div>
+      </div>
+      <div id="transport">
+        <div class="tc" id="tc-current" title="Playhead position">00:00:00:00</div>
+        <div class="transport-btns">
+          <button class="tbtn" data-cmd="goStart" title="Go to start (Home)"><svg viewBox="0 0 24 24"><path d="M6 5v14M19 5 9 12l10 7z"/></svg></button>
+          <button class="tbtn" data-cmd="prevEdit" title="Previous edit (Up)"><svg viewBox="0 0 24 24"><path d="M11 6 5 12l6 6M19 6l-6 6 6 6"/></svg></button>
+          <button class="tbtn" data-cmd="stepBack" title="Back one frame (Left)"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+          <button class="tbtn play" id="btn-play" data-cmd="togglePlay" title="Play / Pause (Space)"><svg viewBox="0 0 24 24" class="i-play"><path d="M7 4l13 8-13 8z"/></svg><svg viewBox="0 0 24 24" class="i-pause"><path d="M7 4h4v16H7zM13 4h4v16h-4z"/></svg></button>
+          <button class="tbtn" data-cmd="stepFwd" title="Forward one frame (Right)"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+          <button class="tbtn" data-cmd="nextEdit" title="Next edit (Down)"><svg viewBox="0 0 24 24"><path d="m13 6 6 6-6 6M5 6l6 6-6 6"/></svg></button>
+          <button class="tbtn" data-cmd="goEnd" title="Go to end (End)"><svg viewBox="0 0 24 24"><path d="M18 5v14M5 5l10 7-10 7z"/></svg></button>
+        </div>
+        <div class="transport-right">
+          <span id="rate-ind" class="rate"></span>
+          <select id="audio-track" title="Audio track to preview"></select>
+          <svg viewBox="0 0 24 24" class="vol-icon"><path d="M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6"/></svg>
+          <input id="volume" type="range" min="0" max="1" step="0.01" value="0.8" title="Preview volume">
+          <div class="tc dim" id="tc-total" title="Timeline duration">00:00:00:00</div>
+        </div>
+      </div>
+    </section>
+
+    <aside id="side" class="panel">
+      <div class="panel-head tabs">
+        <button class="tab" data-tab="inspector" title="Edit the selected title or transition">Inspector</button>
+        <button class="tab on" data-tab="loading" title="Find and cut loading screens">Loading</button>
+        <button class="tab" data-tab="audio" title="Match a separate mic / phone recording to your videos (File → Match Audio)">Match audio</button>
+      </div>
+      <div id="tab-inspector" class="tabpane">
+        <div id="insp-body" class="panel-body"></div>
+      </div>
+      <div id="tab-loading" class="tabpane on">
+        <div class="pane-tools"><button class="mini" data-cmd="scan" title="Scan the clips on the timeline">Scan…</button></div>
+        <div id="det-body" class="panel-body"></div>
+        <div id="det-foot" class="panel-foot"></div>
+      </div>
+      <div id="tab-audio" class="tabpane">
+        <div id="audio-body" class="panel-body"></div>
+        <div id="audio-foot" class="panel-foot"></div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="splitter" title="Drag to resize"></div>
+
+  <section id="timeline-wrap">
+    <div id="tl-toolbar">
+      <div id="tl-info"></div>
+      <div class="grow"></div>
+      <div id="tl-marks"></div>
+      <button class="mini" data-cmd="zoomOut" title="Zoom out (-)">−</button>
+      <input id="zoom" type="range" min="0" max="1000" value="0" title="Zoom (Ctrl+scroll)">
+      <button class="mini" data-cmd="zoomIn" title="Zoom in (=)">+</button>
+      <button class="mini" data-cmd="zoomFit" title="Zoom to fit (Shift+Z)">Fit</button>
+    </div>
+    <div id="tl-canvas-wrap"><canvas id="tl"></canvas></div>
+    <div id="tl-scroll"><div id="tl-scroll-inner"></div></div>
+  </section>
+
+  <footer id="statusbar"><span id="status-left"></span><span class="grow"></span><span id="status-right"></span></footer>
+</div>
+<div id="modal-root"></div>
+<div id="toasts"></div>
+<div id="tooltip"></div>
+
+<script src="js/util.js"></script>
+<script src="js/fxcore.js"></script>
+<script src="js/state.js"></script>
+<script src="js/player.js"></script>
+<script src="js/titles.js"></script>
+<script src="js/timeline.js"></script>
+<script src="js/panels.js"></script>
+<script src="js/inspector.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
