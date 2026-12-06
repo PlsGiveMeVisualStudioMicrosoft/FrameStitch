@@ -1,7 +1,7 @@
 {
   "name": "framestitch",
   "productName": "FrameStitch",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Frame-accurate FFmpeg video stitcher and cutter with smart cut",
   "main": "main.js",
   "scripts": {

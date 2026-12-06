@@ -276,6 +276,30 @@ ipcMain.handle('media:proxy', wrap(async (e, { taskId, file, kind }) => {
   return pathToFileURL(out).href;
 }));
 
+// Reverse a clip: a reversed copy of frames [a, b) in a "FrameStitch Reversed"
+// folder next to the original (reused if it was made before)
+ipcMain.handle('clip:reverse', wrap(async (e, { taskId, file, a, b }) => {
+  const ent = await getEntry(file);
+  if (!ent.analysis) throw new Error('The file is not analyzed yet');
+  const dir = path.join(path.dirname(file), 'FrameStitch Reversed');
+  const out = path.join(dir, `${path.parse(file).name}_reversed_${a}-${b}.mkv`);
+  if (fs.existsSync(out)) return { path: out };
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmp = out.replace(/\.mkv$/, '.part.mkv');
+  if (!encodersPromise) encodersPromise = media.detectEncoders().catch(() => ['libx264']);
+  const encoders = await encodersPromise;
+  try {
+    await withTask(taskId, (signal) => require('./src/reverse').reverseClip(file, ent.info, ent.analysis, a, b, tmp, {
+      signal, encoders, onProgress: (p) => sendProgress(e.sender, taskId, { progress: p }),
+    }));
+  } catch (err) {
+    fs.promises.unlink(tmp).catch(() => {});
+    throw err;
+  }
+  fs.renameSync(tmp, out);
+  return { path: out };
+}));
+
 function buildJob(job) {
   const sources = {};
   for (const it of job.items) {
@@ -355,12 +379,13 @@ ipcMain.handle('app:info', wrap(async () => {
 
 const VIDEO_EXT = ['mp4', 'mkv', 'mov', 'm4v', 'webm', 'ts', 'm2ts', 'mts', 'flv', 'avi', 'wmv'];
 const AUDIO_EXT = ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus', 'wma', 'aif', 'aiff', 'amr', '3gp'];
+const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'jfif', 'svg', 'webp', 'bmp', 'gif', 'avif'];
 
 ipcMain.handle('dialog:openMedia', async () => {
   const r = await dialog.showOpenDialog(win, {
-    title: 'Add videos or audio recordings', properties: ['openFile', 'multiSelections'],
-    filters: [{ name: 'Videos and audio', extensions: [...VIDEO_EXT, ...AUDIO_EXT] }, { name: 'Videos', extensions: VIDEO_EXT },
-      { name: 'Audio recordings', extensions: AUDIO_EXT }, { name: 'All files', extensions: ['*'] }],
+    title: 'Add videos, audio or pictures', properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'Videos, audio and pictures', extensions: [...VIDEO_EXT, ...AUDIO_EXT, ...IMAGE_EXT] }, { name: 'Videos', extensions: VIDEO_EXT },
+      { name: 'Audio recordings', extensions: AUDIO_EXT }, { name: 'Pictures', extensions: IMAGE_EXT }, { name: 'All files', extensions: ['*'] }],
   });
   return r.canceled ? [] : r.filePaths;
 });
@@ -375,7 +400,7 @@ ipcMain.handle('dialog:openRecordings', async () => {
 
 ipcMain.handle('dialog:locate', async (e, name) => {
   const r = await dialog.showOpenDialog(win, { title: `Locate ${name}`, properties: ['openFile'],
-    filters: [{ name: 'Videos', extensions: VIDEO_EXT }, { name: 'All files', extensions: ['*'] }] });
+    filters: [{ name: 'Videos', extensions: VIDEO_EXT }, { name: 'Pictures', extensions: IMAGE_EXT }, { name: 'All files', extensions: ['*'] }] });
   return r.canceled ? null : r.filePaths[0];
 });
 
@@ -413,6 +438,14 @@ ipcMain.handle('fonts:info', wrap(async (e, file) => {
   return { path: file, size: st.size, mtime: st.mtimeMs, ...fonts.parseFont(file) };
 }));
 ipcMain.handle('fonts:read', wrap(async (e, file) => new Uint8Array(await fs.promises.readFile(file))));
+// pictures: the file's bytes (decoded in the renderer, which draws preview and export)
+ipcMain.handle('image:read', wrap(async (e, file) => {
+  if (!IMAGE_EXT.includes(path.extname(file).slice(1).toLowerCase())) throw new Error('Not a picture file');
+  if (!fs.existsSync(file)) throw new Error('File not found');
+  const st = await fs.promises.stat(file);
+  if (st.size > 400 * 1024 * 1024) throw new Error('The picture file is too large');
+  return { bytes: new Uint8Array(await fs.promises.readFile(file)), size: st.size, mtime: st.mtimeMs };
+}));
 ipcMain.handle('dialog:openFont', async () => {
   const r = await dialog.showOpenDialog(win, { title: 'Load font files', properties: ['openFile', 'multiSelections'],
     filters: [{ name: 'Fonts', extensions: ['ttf', 'otf', 'ttc', 'woff', 'woff2'] }, { name: 'All files', extensions: ['*'] }] });
@@ -485,12 +518,13 @@ function buildMenu() {
       menuItem('Ripple Delete', 'rippleDelete', 'Delete'),
       menuItem('Delete (Leave Gap)', 'lift', 'Shift+Delete'),
       menuItem('Unlink Audio', 'unlink', 'CmdOrCtrl+Alt+L'),
+      menuItem('Reverse Clip', 'reverseClip'),
       { type: 'separator' },
       menuItem('Add Title', 'addTitle', 'T'),
       menuItem('Add Transition', 'addTransition', 'CmdOrCtrl+T'),
-      menuItem('Copy Titles', 'copy', 'CmdOrCtrl+C'),
-      menuItem('Cut Titles', 'cut', 'CmdOrCtrl+X'),
-      menuItem('Paste Titles', 'paste', 'CmdOrCtrl+V'),
+      menuItem('Copy', 'copy', 'CmdOrCtrl+C'),
+      menuItem('Cut', 'cut', 'CmdOrCtrl+X'),
+      menuItem('Paste at Playhead', 'paste', 'CmdOrCtrl+V'),
       { type: 'separator' },
       menuItem('Trim Start to Playhead', 'trimStart', 'CmdOrCtrl+Shift+['),
       menuItem('Trim End to Playhead', 'trimEnd', 'CmdOrCtrl+Shift+]'),
@@ -505,6 +539,7 @@ function buildMenu() {
     ] },
     { label: 'View', submenu: [
       menuItem('Snapping', 'toggleSnap', 'N'),
+      menuItem('Ripple Edits', 'toggleRipple', 'R'),
       menuItem('Zoom In', 'zoomIn', '='),
       menuItem('Zoom Out', 'zoomOut', '-'),
       menuItem('Zoom to Fit', 'zoomFit', 'Shift+Z'),

@@ -1,5 +1,5 @@
 'use strict';
-/* global U, S, P, FX, TT */
+/* global U, S, P, FX, TT, IM */
 
 const T = (() => {
   const canvas = U.$('#tl');
@@ -104,6 +104,18 @@ const T = (() => {
     return Math.abs(db) < 0.25 ? 1 : 10 ** (db / 20);
   }
   function dbText(g) { return g <= 0 ? '−∞ dB' : `${20 * Math.log10(g) >= 0 ? '+' : '−'}${Math.abs(20 * Math.log10(g)).toFixed(1)} dB`; }
+  // fade handles: small squares at the top corners of an audio clip
+  function fadeHandleXs(a) {
+    const x0 = X(a.start), x1 = X(S.acEnd(a)), [fi, fo] = S.acFades(a);
+    return [U.clamp(X(a.start + fi), x0 + 5, x1 - 5), U.clamp(X(S.acEnd(a) - fo), x0 + 5, x1 - 5)];
+  }
+  function fadeHandleAt(a, ln, x, y) {
+    if (a.lk || X(S.acEnd(a)) - X(a.start) < 24 || y < ln.y - 1 || y > ln.y + 11) return null;
+    const [hi, ho] = fadeHandleXs(a);
+    const di = Math.abs(x - hi), dout = Math.abs(x - ho);
+    if (Math.min(di, dout) > 6) return null;
+    return di <= dout ? 'in' : 'out';
+  }
   function freeClipAt(trackId, f) { return S.state.aclips.find((a) => a.track === trackId && f >= a.start && f < S.acEnd(a)) || null; }
 
   function minPpf() { return Math.min(MAX_PPF, Math.max(1e-4, (W - HEADER - 24) / Math.max(1, S.end))); }
@@ -225,6 +237,7 @@ const T = (() => {
       const x0 = X(L.start), x1 = X(L.end);
       if (x1 < HEADER - EDGE || x0 > W + EDGE) continue;
       if (x1 - x0 < EDGE * 2.2) continue;
+      if (!S.state.ripple && L.c.type === 'gap') continue;
       if (Math.abs(x - x0) <= EDGE && x >= HEADER) return { L, side: 'L' };
       if (Math.abs(x - x1) <= EDGE) return { L, side: 'R' };
     }
@@ -298,6 +311,12 @@ const T = (() => {
       if (a) {
         if (!ln.locked) {
           const x0 = X(a.start), x1 = X(S.acEnd(a));
+          const fh = fadeHandleAt(a, ln, x, y);
+          if (fh) {
+            drag = { type: 'afade', side: fh, id: a.id };
+            S.liveBegin(fh === 'in' ? 'Audio fade in' : 'Audio fade out');
+            return;
+          }
           if (Math.abs(y - gainY(ln.y, a.gain != null ? a.gain : 1)) <= 4 && x1 - x0 > 12) {
             drag = { type: 'gain', ids: new Set([a.id]), laneY: ln.y };
             S.liveBegin('Clip volume');
@@ -347,6 +366,10 @@ const T = (() => {
         const c = edge.L.c;
         drag = { type: 'trim', side: edge.side, id: c.id, orig: { ...c }, start: edge.L.start, len: edge.L.len,
           layoutSnap: S.layout.map((L) => ({ id: L.c.id, start: L.start, end: L.end })) };
+        if (!S.state.ripple) {
+          const cl = S.state.clips, i = cl.indexOf(c), nb = cl[edge.side === 'R' ? i + 1 : i - 1];
+          drag.free = { gid: nb && nb.type === 'gap' ? nb.id : U.uid(), base: nb && nb.type === 'gap' ? nb.len : 0, open: edge.side === 'R' && i === cl.length - 1 };
+        }
         S.liveBegin(edge.side === 'L' ? 'Trim start' : 'Trim end', { id: c.id, side: edge.side, start: edge.L.start, len: edge.L.len });
         return;
       }
@@ -427,7 +450,9 @@ const T = (() => {
         if (a && !ln.locked) {
           const x0 = X(a.start), x1 = X(S.acEnd(a));
           const g = a.gain != null ? a.gain : 1;
-          if (Math.abs(y - gainY(ln.y, g)) <= 4 && x1 - x0 > 12) { c2 = 'ns-resize'; U.tip.show(e.clientX, e.clientY, `Volume ${dbText(g)} (drag up/down)`); }
+          const fh = fadeHandleAt(a, ln, x, y);
+          if (fh) { c2 = 'col-resize'; const v = S.acFades(a)[fh === 'in' ? 0 : 1]; U.tip.show(e.clientX, e.clientY, `Fade ${fh} ${(v / S.fpsV()).toFixed(2)} s (drag)`); }
+          else if (Math.abs(y - gainY(ln.y, g)) <= 4 && x1 - x0 > 12) { c2 = 'ns-resize'; U.tip.show(e.clientX, e.clientY, `Volume ${dbText(g)} (drag up/down)`); }
           else if (x1 - x0 > EDGE * 2.2 && (Math.abs(x - x0) <= EDGE || Math.abs(x - x1) <= EDGE)) { c2 = 'ew-resize'; U.tip.hide(); }
           else { c2 = 'grab'; const m = S.mediaOf(a); U.tip.show(e.clientX, e.clientY, `${m ? m.name : 'Missing'} · ${U.tc(a.len, S.fpsV())}${g !== 1 ? ` · ${dbText(g)}` : ''}`); }
         } else if (a) { c2 = 'not-allowed'; U.tip.show(e.clientX, e.clientY, `Track ${ln.label} is locked`); } else U.tip.hide();
@@ -462,13 +487,28 @@ const T = (() => {
     } else if (drag.type === 'trim') {
       doTrim(x, e);
     } else if (drag.type === 'press') {
-      if (Math.abs(x - drag.x0) > 5) { drag.type = 'move'; }
+      if (Math.abs(x - drag.x0) > 5) {
+        drag.type = 'move';
+        const L0 = S.layout.find((L) => L.c.id === drag.id);
+        drag.grab = L0 ? F(drag.x0) - L0.start : 0;
+      }
     } else if (drag.type === 'gain') {
       const g = gainFromY(drag.laneY, y);
       S.setGain(drag.ids, g);
       S.liveUpdate();
       U.tip.show(e.clientX, e.clientY, `Volume ${dbText(g)}`);
       invalidate();
+    } else if (drag.type === 'afade') {
+      const a = S.aclip(drag.id);
+      if (a) {
+        const f = Math.round(F(x)), [fi, fo] = S.acFades(a);
+        let v;
+        if (drag.side === 'in') v = a.fadeIn = U.clamp(f - a.start, 0, a.len - fo);
+        else v = a.fadeOut = U.clamp(S.acEnd(a) - f, 0, a.len - fi);
+        S.liveUpdate();
+        U.tip.show(e.clientX, e.clientY, `Fade ${drag.side} ${(v / S.fpsV()).toFixed(2)} s`);
+        invalidate();
+      }
     } else if (drag.type === 'atrim') {
       doAudioTrim(x, e);
     } else if (drag.type === 'apress' && !drag.locked && (Math.abs(x - drag.x0) > 5 || Math.abs(y - drag.y0) > 8)) {
@@ -489,7 +529,14 @@ const T = (() => {
       S.liveBegin('Move title');
     }
     if (drag && drag.type === 'tmove') doTitleMove(x, y, e);
-    if (drag.type === 'move') {
+    if (drag.type === 'move' && !S.state.ripple) {
+      const f = Math.max(0, snapFrame(Math.round(F(x) - drag.grab)));
+      drag.dropFrame = f;
+      dropX = X(f);
+      canvas.style.cursor = 'grabbing';
+      U.tip.show(e.clientX, e.clientY, U.tc(f, S.fpsV()));
+      invalidate();
+    } else if (drag.type === 'move') {
       let best = 0, bd = Infinity;
       const n = S.layout.length;
       for (let i = 0; i <= n; i++) {
@@ -512,7 +559,7 @@ const T = (() => {
     dropX = null;
     U.tip.hide();
     stopAutoScroll();
-    if (d.type === 'trim' || d.type === 'gain' || d.type === 'trlen') S.liveEnd(true);
+    if (d.type === 'trim' || d.type === 'gain' || d.type === 'trlen' || d.type === 'afade') S.liveEnd(true);
     else if (d.type === 'atrim' || d.type === 'ttrim') { S.settleAudioClips(d.ids); S.liveEnd(true); }
     else if (d.type === 'tmove') {
       if (d.newTracks) for (const m of d.orig) {
@@ -542,6 +589,10 @@ const T = (() => {
       S.state.selection.clear();
       S.state.selection.add(d.id);
       S.emit('selection');
+    } else if (d.type === 'move' && d.dropFrame != null) {
+      const ids = new Set(S.state.selection);
+      if (!ids.size || !ids.has(d.id)) { ids.clear(); ids.add(d.id); }
+      S.edit('Move clips', () => S.placeIds(ids, d.dropFrame, d.id));
     } else if (d.type === 'move' && d.dropIndex != null) {
       const ids = new Set(S.state.selection);
       if (!ids.size) ids.add(d.id);
@@ -556,7 +607,7 @@ const T = (() => {
   }
   canvas.addEventListener('pointerup', finishDrag);
   canvas.addEventListener('pointercancel', () => {
-    if (drag && ['trim', 'gain', 'atrim', 'amove', 'ttrim', 'tmove', 'trlen'].includes(drag.type)) { S.liveEnd(false); drag = null; }
+    if (drag && ['trim', 'gain', 'atrim', 'amove', 'ttrim', 'tmove', 'trlen', 'afade'].includes(drag.type)) { S.liveEnd(false); drag = null; }
     finishDrag();
   });
   canvas.addEventListener('lostpointercapture', () => { if (drag) finishDrag(); });
@@ -588,25 +639,26 @@ const T = (() => {
     let label = '';
     if (drag.side === 'L') {
       const delta = mf - drag.start;
-      if (c.type === 'gap') c.len = Math.max(1, o.len - delta);
+      if (c.type !== 'clip') c.len = Math.max(1, o.len - delta);
       else {
         const r = S.ratio(c);
         c.in = U.clamp(o.in + Math.round(delta / r), 0, o.out - 1);
       }
-      const d = c.type === 'gap' ? o.len - c.len : c.in - o.in;
+      const d = c.type !== 'clip' ? o.len - c.len : c.in - o.in;
       label = `Start ${d >= 0 ? '+' : '−'}${Math.abs(d)}f`;
     } else {
       const delta = mf - (drag.start + drag.len);
-      if (c.type === 'gap') c.len = Math.max(1, o.len + delta);
+      if (c.type !== 'clip') c.len = Math.max(1, o.len + delta);
       else {
         const s = S.src(c.src);
         const r = S.ratio(c);
         const max = s && s.frameCount ? s.frameCount : o.out;
         c.out = U.clamp(o.out + Math.round(delta / r), o.in + 1, max);
       }
-      const d = c.type === 'gap' ? c.len - o.len : c.out - o.out;
+      const d = c.type !== 'clip' ? c.len - o.len : c.out - o.out;
       label = `End ${d >= 0 ? '+' : '−'}${Math.abs(d)}f`;
     }
+    if (drag.free) S.freeTrim(c.id, drag.side, drag.len, drag.free.gid, drag.free.base, drag.free.open);
     S.liveUpdate();
     const len = S.clipLen(c);
     U.tip.show(e.clientX, e.clientY, `${label}  ·  ${U.tc(len, fps)}`);
@@ -731,10 +783,18 @@ const T = (() => {
     const { x, y } = local(e);
     const types = [...e.dataTransfer.types];
     const isVideo = types.includes('application/x-fs-video');
-    const ln = y >= vY + VH ? laneAt(y) : null;
+    const isImage = types.includes('application/x-fs-image');
+    updV();
     const frame = Math.max(0, snapFrame(F(x)));
+    // a picture above V1 is an overlay on a text track (or a new one at the top)
+    if (isImage && y < vY) {
+      const tl = textLaneAt(y);
+      return tl ? { lane: 'text', trackId: tl.t.id, frame, y: tl.y, h: TLH } : { lane: 'tnew', trackId: null, frame, y: RULER, h: DET + GAP - 1 };
+    }
+    const ln = y >= vY + VH && !isImage ? laneAt(y) : null;
     if (ln && (ln.kind === 'free' || ln.kind === 'new')) return { lane: ln.kind, trackId: ln.kind === 'free' ? ln.t.id : null, frame, y: ln.y };
-    if (!isVideo) { const nz = newZoneY(); return { lane: 'new', trackId: null, frame, y: nz }; }
+    if (!isVideo && !isImage) { const nz = newZoneY(); return { lane: 'new', trackId: null, frame, y: nz }; }
+    if (!S.state.ripple) return { lane: 'v', frame, insertX: X(frame) };
     let best = 0, bd = Infinity;
     const n = S.layout.length;
     for (let i = 0; i <= n; i++) { const d = Math.abs(X(i < n ? S.layout[i].start : S.total) - x); if (d < bd) { bd = d; best = i; } }
@@ -877,6 +937,7 @@ const T = (() => {
         if (w > 50) { ctx.fillStyle = '#5c5c64'; ctx.fillText('Gap', x0 + 8, vY + VH / 2); }
         continue;
       }
+      if (c.type === 'still') { drawStill(L, x0, x1, w, isSel, fps); continue; }
       const s = S.src(c.src);
       const missing = !s || s.status === 'missing' || s.status === 'error';
       const base = missing ? '#7a2b2e' : (s.color || '#3d74b8');
@@ -986,6 +1047,11 @@ const T = (() => {
       if (dropHint.lane === 'v') {
         ctx.fillStyle = '#e8a33d';
         ctx.fillRect(Math.round(dropHint.insertX) - 1, vY - 4, 3, VH + 8);
+      } else if (dropHint.lane === 'text' || dropHint.lane === 'tnew') {
+        ctx.fillStyle = 'rgba(232,163,61,0.25)';
+        ctx.fillRect(X(dropHint.frame), dropHint.y, Math.max(40, 5 * S.fpsV() * ppf), dropHint.h);
+        ctx.fillStyle = '#e8a33d';
+        ctx.fillRect(Math.round(X(dropHint.frame)) - 1, dropHint.y, 2, dropHint.h);
       } else {
         ctx.fillStyle = 'rgba(232,163,61,0.25)';
         ctx.fillRect(X(dropHint.frame), dropHint.y, Math.max(40, 6 * S.fpsV() * ppf), AH);
@@ -1172,6 +1238,41 @@ const T = (() => {
     }
   }
 
+  // a picture on V1: thumbnails along the block, its name and length
+  function drawStill(L, x0, x1, w, isSel, fps) {
+    const c = L.c;
+    const im = S.state.images.get(c.img);
+    const e = im && typeof IM !== 'undefined' ? IM.get(im.path) : null;
+    if (im && !e) IM.ensure(im.path);
+    const missing = !im || im.status === 'missing' || im.status === 'error';
+    ctx.fillStyle = shade(missing ? '#7a2b2e' : '#4f6b45', isSel ? 1.15 : 0.78);
+    roundRect(x0 + 0.5, vY, w - 1, VH, 4);
+    ctx.fill();
+    if (e && e.thumb && w > 10) {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(Math.max(x0 + 2, HEADER), vY + 22, Math.min(x1, W) - Math.max(x0 + 2, HEADER) - 2, VH - 42); ctx.clip();
+      const th = VH - 44, tw = Math.max(8, th * (e.w / e.h));
+      ctx.imageSmoothingQuality = 'high';
+      const first = Math.max(x0 + 3, x0 + 3 + Math.floor((HEADER - x0) / (tw + 2)) * (tw + 2));
+      for (let tx = first; tx < Math.min(x1, W); tx += tw + 2) ctx.drawImage(e.thumb, tx, vY + 23, tw, th);
+      ctx.restore();
+    }
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    ctx.fillRect(x0 + 0.5, vY + VH - 18, w - 1, 18);
+    if (isSel) { ctx.strokeStyle = '#e8a33d'; ctx.lineWidth = 2; roundRect(x0 + 1.5, vY + 1, w - 3, VH - 2, 4); ctx.stroke(); ctx.lineWidth = 1; }
+    if (w > 30) {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(x0 + 4, vY, w - 8, VH); ctx.clip();
+      ctx.fillStyle = '#fff';
+      ctx.font = '600 12px "Segoe UI", system-ui, sans-serif';
+      ctx.fillText(im ? im.name : 'Missing picture', Math.max(x0, HEADER) + 6, vY + 12);
+      ctx.font = '11px "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.fillText(`${U.tc(L.len, fps)}${missing ? '  · missing file' : ''}`, Math.max(x0, HEADER) + 6, vY + VH - 9);
+      ctx.restore();
+    }
+  }
+
   function drawTextLane(ln, sel) {
     const fps = S.fpsV();
     for (const a of S.state.tclips) {
@@ -1181,8 +1282,10 @@ const T = (() => {
       const w = Math.max(1, x1 - x0);
       const isSel = sel.has(a.id);
       const f = a.fontPath && typeof TT !== 'undefined' ? TT.fontEntry(a.fontPath) : null;
-      const bad = f && (f.status === 'missing' || f.status === 'error');
-      ctx.fillStyle = bad ? '#7a2b2e' : isSel ? '#9a4f8c' : '#6e3a65';
+      const isImg = a.kind === 'image';
+      const im = isImg ? S.state.images.get(a.img) : null;
+      const bad = isImg ? !im || im.status === 'missing' || im.status === 'error' : f && (f.status === 'missing' || f.status === 'error');
+      ctx.fillStyle = bad ? '#7a2b2e' : isImg ? (isSel ? '#5d7f52' : '#40593a') : isSel ? '#9a4f8c' : '#6e3a65';
       roundRect(x0 + 0.5, ln.y, w - 1, TLH, 4);
       ctx.fill();
       // fades: ramps at the ends
@@ -1200,7 +1303,12 @@ const T = (() => {
         ctx.beginPath(); ctx.rect(x0 + 4, ln.y, w - 8, TLH); ctx.clip();
         ctx.fillStyle = 'rgba(255,255,255,0.92)';
         ctx.font = '600 11px "Segoe UI", system-ui, sans-serif';
-        ctx.fillText(`T  ${String(a.text).split('\n')[0] || ' '}${bad ? '  · font missing' : ''}`, Math.max(x0, HEADER) + 6, ln.y + TLH / 2);
+        if (isImg) {
+          const e = im && IM.get(im.path);
+          let tx = Math.max(x0, HEADER) + 5;
+          if (e && e.thumb) { const th = TLH - 8, tw = Math.min(th * 2.5, th * (e.w / e.h)); ctx.imageSmoothingQuality = 'high'; ctx.drawImage(e.thumb, tx, ln.y + 4, tw, th); tx += tw + 6; }
+          ctx.fillText(`${im ? im.name : 'Missing picture'}${bad ? '  · missing file' : ''}`, tx, ln.y + TLH / 2);
+        } else ctx.fillText(`T  ${String(a.text).split('\n')[0] || ' '}${bad ? '  · font missing' : ''}`, Math.max(x0, HEADER) + 6, ln.y + TLH / 2);
         ctx.restore();
       }
     }
@@ -1312,6 +1420,25 @@ const T = (() => {
         ctx.restore();
       }
       if (w > 12) drawGainLine(x0, x1, ln.y, g);
+      // fades: shaded corners with a ramp line, and the handles
+      if (!a.lk && w >= 24) {
+        const [fi, fo] = S.acFades(a), [hi, ho] = fadeHandleXs(a), yb = ln.y + AH;
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.strokeStyle = 'rgba(255,214,102,0.9)';
+        if (fi) {
+          const fx = X(a.start + fi);
+          ctx.beginPath(); ctx.moveTo(x0, ln.y); ctx.lineTo(fx, ln.y); ctx.lineTo(x0, yb); ctx.closePath(); ctx.fill();
+          ctx.beginPath(); ctx.moveTo(x0, yb); ctx.lineTo(fx, ln.y); ctx.stroke();
+        }
+        if (fo) {
+          const fx = X(S.acEnd(a) - fo);
+          ctx.beginPath(); ctx.moveTo(x1, ln.y); ctx.lineTo(fx, ln.y); ctx.lineTo(x1, yb); ctx.closePath(); ctx.fill();
+          ctx.beginPath(); ctx.moveTo(fx, ln.y); ctx.lineTo(x1, yb); ctx.stroke();
+        }
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(Math.round(hi) - 3, ln.y + 1, 6, 6);
+        ctx.fillRect(Math.round(ho) - 3, ln.y + 1, 6, 6);
+      }
     }
     if (ln.locked) {
       ctx.fillStyle = 'rgba(232,163,61,0.06)';

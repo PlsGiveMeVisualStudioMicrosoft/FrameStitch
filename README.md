@@ -18,7 +18,9 @@ Made for gameplay recordings from OBS (H.264, HEVC and AV1) and camera footage
 - **Smart cut export.** Whole GOPs are stream-copied and only the frames between a
   cut and the next keyframe are re-encoded, matched to the source's codec, profile,
   bit depth and colour. The result is frame-exact, and the export dialog shows how
-  many frames will be re-encoded (usually well under 1%).
+  many frames will be re-encoded (usually well under 1%). A clip with a different
+  resolution or frame rate (e.g. camera slow motion) is re-encoded on its own,
+  cropped to fill the frame, and the rest is still copied.
 - **H.264, HEVC and AV1**, 8- and 10-bit, in MP4 or MKV. Open-GOP camera files are
   spliced cleanly by rewriting a few header bits, without re-encoding a picture.
 - **Loading-screen finder.** Scans the timeline for near-black stretches (game
@@ -31,12 +33,15 @@ Made for gameplay recordings from OBS (H.264, HEVC and AV1) and camera footage
 - **Titles.** Any installed or loaded font, outline, shadow, box, fades and
   animations (slide, pop, typewriter, word by word). They're rendered from the
   font outlines at the export resolution, so 4K titles stay sharp.
+- **Pictures.** PNG, JPG, SVG, WebP, BMP, GIF and AVIF, as full-screen stills
+  between clips or as overlays (logos, picture-in-picture) you can move, resize and
+  fade. Drawn at the export resolution; SVGs stay vector-sharp at any size.
 - **Transitions.** Cross dissolve (using handles), dip to black or white, zoom
   blur and blur, with matching audio crossfades.
 - **GPU export.** *Re-encode everything* mode can use AMD AMF, NVIDIA NVENC or
   Intel Quick Sync.
 - **NLE-style editing.** Ripple trims, J/K/L shuttle, snapping, in/out marks,
-  unlimited undo, auto-saved projects (`.fsproj`).
+  reverse clips, unlimited undo, auto-saved projects (`.fsproj`).
 
 ## Install (Windows 10/11, 64-bit)
 
@@ -56,7 +61,9 @@ Made for gameplay recordings from OBS (H.264, HEVC and AV1) and camera footage
 ## Quick start
 
 1. **Drag your recordings onto the window.** Several files are added in name order
-   (OBS's date-based names come out chronological).
+   (OBS's date-based names come out chronological). Dropped on the preview or the
+   timeline, they're added to the end of the timeline; dropped on the **Media**
+   panel, they only go into the Media panel, ready to drag onto the timeline later.
 2. **Find loading screens:** *Find loading screens* (`Ctrl L`) → *Scan timeline*.
    Click a result to jump to it (it's marked In/Out), uncheck any that aren't
    loading screens, then click *Cut N checked*.
@@ -68,13 +75,20 @@ Made for gameplay recordings from OBS (H.264, HEVC and AV1) and camera footage
 Projects save as `.fsproj` (`Ctrl S`). Unsaved work is kept automatically and
 offered back if the app closes unexpectedly.
 
+**Reverse a clip:** select it (or put the playhead on it) and choose
+**Edit → Reverse Clip**. FrameStitch renders a reversed copy, picture and sound, into
+a `FrameStitch Reversed` folder next to the original file (progress in the status
+bar), then the clip plays backwards. It's encoded like smart cut's re-encoded
+frames, so the export can still copy it. **Reverse Clip** on a reversed clip makes
+it play forwards again.
+
 ## Export modes
 
 | Mode | What it does | Use it for |
 |---|---|---|
-| **Smart cut** (default) | Copies whole GOPs, re-encodes only the frames between each cut and the next keyframe (x264 / x265 / SVT-AV1, quality 12, preset slow). Every copied segment is verified; anything that can't be copied safely is re-encoded instead. | Files with the same resolution and frame rate. Frame-exact, near-lossless, fast. |
+| **Smart cut** (default) | Copies whole GOPs, re-encodes only the frames between each cut and the next keyframe (x264 / x265 / SVT-AV1, quality 12, preset slow). Every copied segment is verified; anything that can't be copied safely is re-encoded instead. Clips from files with a different resolution, frame rate or codec than the project are re-encoded whole, scaled and cropped to fill the frame; everything else is still copied. | Almost everything. Frame-exact, near-lossless, fast. |
 | **Lossless (keyframe cuts)** | Copy only, no re-encoding at all. Each cut moves outward to the nearest keyframe. | When you don't need exact frames. Can't draw titles or transitions. |
-| **Re-encode everything** | Encodes the whole timeline, optionally on the GPU (AMF, NVENC, Quick Sync; AV1 on the GPU for AV1 sources). | Mixed resolutions or frame rates, or changing codec. |
+| **Re-encode everything** | Encodes the whole timeline, optionally on the GPU (AMF, NVENC, Quick Sync; AV1 on the GPU for AV1 sources). | Changing the codec or output size. |
 
 Audio is always rebuilt sample-exactly from the sources, mixed into one track and
 encoded once (AAC 320 kbps by default; FLAC or PCM for MKV). *Smooth audio at cuts*
@@ -102,11 +116,18 @@ header, so the result plays in VLC, mpv, Chrome, Firefox and on YouTube.
 - **Unlink** (`Ctrl Alt L`) moves a video clip's own audio onto an audio track, where
   you can move, trim, split and delete it on its own.
 - **Audio clips:** drag to move (also to another track), drag an edge to trim,
-  `Ctrl D` splits, `Delete` removes. Drag the **volume line** for clip volume
+  `Ctrl D` splits, `Delete` removes, `Ctrl C` / `Ctrl V` copy and paste. Drag the **volume line** for clip volume
   (−∞ to +6 dB).
-- **Tracks:** **M** mutes a track and the **padlock** locks it. Cutting video shifts
-  unlocked audio tracks along so everything stays in sync; a locked track (e.g. a
-  music bed) stays put.
+- **Fades:** drag the small white handle in a clip's top-left or top-right corner
+  inward to fade it in or out. The preview and the export follow the same ramp.
+  (For a video clip's own sound, unlink it first, or use a transition.)
+- **Tracks:** **M** mutes a track and the **padlock** locks it.
+- **Ripple** (toolbar button or `R`, on by default): deleting, trimming, moving and
+  inserting video pushes the clips after it and every unlocked audio track and
+  title along, so everything stays in sync. Turn it **off** and nothing gets
+  pushed: drag clips anywhere on the timeline (they overwrite whatever they land
+  on), deletes and trims leave a gap, empty spots play and export as black, and
+  audio and titles stay exactly where they are.
 - **Past the end of the video:** the timeline, playhead and playback extend to the
   end of the last audio clip or title, so you can edit music that runs on after
   the footage. That stretch exports as black. Muted tracks don't extend the export.
@@ -146,6 +167,31 @@ with no dark fringes. On the timeline they work like clips: move, trim, split,
 copy / cut / paste, undo. The eye button hides a text track and hidden tracks
 aren't exported.
 
+## Pictures
+
+Add pictures (PNG, JPG, SVG, WebP, BMP, GIF, AVIF) with **Add media** or by dragging
+them onto the window. They're listed under **Pictures** in the Media panel.
+
+- **Full-screen stills:** drag a picture onto the video track (V1). It's 5 seconds
+  long; drag its edges to change that. It's fitted inside the frame with black bars,
+  never cropped or stretched, and is silent. Pictures dropped onto the preview or
+  the timeline from Explorer are added this way, at the end.
+- **Overlays:** drag a picture above the video track (onto a text track, or above
+  them all for a new one), onto the viewer, or use **Overlay at playhead**. PNG,
+  WebP and SVG transparency is kept. In the viewer, drag it to move it and drag a
+  corner to resize it: it always keeps its shape, the opposite corner stays put
+  (`Alt`: resize from the centre), and the size snaps to the picture's own pixel
+  size. The Inspector has width, **Own size / Fit frame / Fill frame**, opacity,
+  corner positions, shadow, fades and slide / pop animations.
+- **Sharpness:** pictures are decoded at full resolution (EXIF rotation and colour
+  profiles applied) and drawn with high-quality resampling straight at the export
+  resolution, then converted to the video's own colour matrix. A picture shown at
+  its own size (100%) is copied pixel for pixel; SVGs are redrawn as vectors at
+  whatever size they end up. The Inspector warns when a photo is blown up past
+  its own size.
+- Stills and overlays are copied, cut, pasted, split and undone like clips and
+  titles. Smart cut re-encodes only the seconds they cover, at the effects quality.
+
 ## Transitions
 
 **Transition** in the toolbar (or `Ctrl T`) puts a 1-second cross dissolve on the
@@ -168,15 +214,16 @@ Audio follows with an equal-power crossfade (or a fade down and up for dips).
 | `J` `K` `L` | Reverse / stop / forward (press again for 2×, 4×…); hold `K` + tap `J`/`L` to step |
 | `↑` `↓` | Previous / next edit point |
 | `Shift ↑` `Shift ↓` | Previous / next detected loading screen |
-| `Ctrl D` (also `Ctrl B`) | Split at playhead (everything, or only the selected clips) |
+| `Ctrl D` (also `Ctrl B`) | Split at playhead (video, titles and camera sound, or only the selected clips) |
 | `Delete` / `Backspace` | Ripple delete: the In/Out range if set, otherwise the selected clips |
 | `Shift Delete` | Delete and leave a gap |
 | `Ctrl Shift [` / `]` | Trim clip start / end to playhead |
 | `I` `O` `X` `Alt X` | Mark in / out / mark clip / clear marks |
 | `N` | Snapping on / off |
+| `R` | Ripple on / off |
 | `T` | Add a title at the playhead |
 | `Ctrl T` | Add a transition at the nearest cut |
-| `Ctrl C` `Ctrl X` `Ctrl V` | Copy / cut / paste titles |
+| `Ctrl C` `Ctrl X` `Ctrl V` | Copy / cut / paste video clips, audio clips and titles (pasted at the playhead) |
 | `Ctrl Alt L` | Unlink the selected clip's audio |
 | `Ctrl M` | Match audio |
 | `Ctrl L` | Find loading screens |
@@ -215,7 +262,8 @@ downloads it on first launch or finds it as described in [Install](#install-wind
 | `renderer/js/state.js` | Timeline model: clips, tracks, ripple edits, undo |
 | `renderer/js/timeline.js` | Timeline drawing and mouse editing |
 | `renderer/js/player.js` | Two-deck preview playback and audio mixing |
-| `renderer/js/titles.js` | Title layout and drawing (shared by preview and export) |
+| `renderer/js/titles.js` | Title and picture-overlay layout and drawing (shared by preview and export) |
+| `renderer/js/images.js` | Picture decoding (raster and SVG), thumbnails and high-quality drawing |
 | `renderer/js/fxcore.js` | Transition and title timing maths shared by preview and exporter |
 | `renderer/js/app.js`, `panels.js`, `inspector.js`, `util.js` | App wiring, media / export / match panels, the Inspector, helpers |
 | `src/exporter.js` | Export engine: smart cut, lossless and re-encode plans, effects, concat |
@@ -224,9 +272,55 @@ downloads it on first launch or finds it as described in [Install](#install-wind
 | `src/sync.js`, `src/sync-core.js` | Audio matching for external recordings |
 | `src/fonts.js` | Font file parsing and system font listing |
 | `src/selftest.js` | The in-app frame-exact self-test |
+| `src/reverse.js` | Reversed copies of clips (chunked, constant memory) |
 | `src/unzip.js` | Minimal ZIP extractor for the FFmpeg download |
 
 ## Changes
+
+**1.5.0**
+- **Pictures** (PNG, JPG, SVG, WebP, BMP, GIF, AVIF): full-screen stills on the
+  video track (fitted with black bars) and overlays above it that can be moved,
+  resized (shape kept), faded, animated and given a shadow. Rendered at the
+  export resolution for sharp results; SVGs stay vector.
+
+**1.4.10**
+- Files dropped on the Media panel only go into the Media panel, not onto the
+  timeline. Dropping on the preview or timeline still adds them to the timeline.
+
+**1.4.9**
+- Fix: after opening a project (e.g. on restart), titles in the preview could be
+  drawn twice too big and off to the side. Exports weren't affected.
+
+**1.4.8**
+- Copy, cut and paste (`Ctrl C` / `Ctrl X` / `Ctrl V`) work on video and audio clips
+  too, not just titles. Audio pastes onto its own track if there's room, otherwise
+  the next track down. Video is inserted at the playhead (Ripple on) or placed
+  over what's there (Ripple off).
+
+**1.4.7**
+- Fix: Reverse Clip failed with "Blocked channel clip:reverse".
+
+**1.4.6**
+- **Ripple** toggle. On (default): edits push the clips and audio after them, as
+  before 1.4.3. Off: clips go wherever you put them, gaps are black, and nothing
+  else moves.
+
+**1.4.5**
+- **Edit → Reverse Clip**: plays a clip backwards, sound included.
+
+**1.4.4**
+- Smart cut handles clips with a different resolution, frame rate or codec: only
+  those clips are re-encoded (scaled and cropped to fill the frame), the rest is
+  still copied. The preview crops them the same way.
+
+**1.4.3**
+- Cutting, trimming or moving video no longer chops or shifts imported audio
+  (music, voice-over). (Replaced by the Ripple toggle in 1.4.6.)
+- Deleting a selected video clip together with a selected audio clip removes the
+  whole audio clip.
+
+**1.4.2**
+- Fade handles on audio clips: drag a top corner inward to fade in or out.
 
 **1.4.1**
 - The timeline, playhead and playback extend past the last video clip to the end

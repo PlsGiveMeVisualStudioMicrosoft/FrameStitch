@@ -6,7 +6,7 @@ const INVOKE = new Set([
   'app:info', 'dialog:openMedia', 'dialog:locate', 'dialog:openProject', 'dialog:saveProject', 'dialog:exportPath',
   'fs:readText', 'fs:writeText', 'fs:exists', 'path:info', 'shell:showItem', 'shell:openPath', 'app:setTitle',
   'ffmpeg:status', 'ffmpeg:download', 'ffmpeg:choose', 'app:selftest', 'audio:probe', 'audio:prepare', 'sync:run', 'media:probeAny', 'dialog:openRecordings',
-  'fonts:list', 'fonts:info', 'fonts:read', 'dialog:openFont', 'dialog:locateFont', 'fx:cacheDir', 'fx:write',
+  'fonts:list', 'fonts:info', 'fonts:read', 'dialog:openFont', 'dialog:locateFont', 'fx:cacheDir', 'fx:write', 'clip:reverse', 'image:read',
 ]);
 const EVENTS = new Set(['task:progress', 'menu', 'app:close-requested']);
 

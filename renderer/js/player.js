@@ -121,6 +121,20 @@ const P = (() => {
   // Per-frame values come from FX.trFrame, the same as the export.
   const screenEl = U.$('#screen');
   const dimEl = U.$('#fx-dim');
+  // the video box is the project frame; clips of another shape are cropped to
+  // fill it, like the export does
+  let boxKey = '';
+  function fitBox() {
+    const r = screenEl.getBoundingClientRect();
+    const W = S.state.width || 1920, H = S.state.height || 1080;
+    const key = `${r.width}|${r.height}|${W}|${H}`;
+    if (key === boxKey || !r.width) return;
+    boxKey = key;
+    const k = Math.min(r.width / W, r.height / H);
+    screenEl.style.setProperty('--fw', `${W * k}px`);
+    screenEl.style.setProperty('--fh', `${H * k}px`);
+  }
+  new ResizeObserver(fitBox).observe(screenEl);
   let partner = null; // dissolve: the other deck { deck, s, c, role: 'A'|'B', tr, ready }
   let fxMul = 1;      // audio gain of the current deck during a dissolve
   function videoRect() {
@@ -250,7 +264,11 @@ const P = (() => {
       if (!f) { f = { el: newAudioEl(), url: null }; freeEls.set(t.id, f); }
       if (f.url !== m.url) { f.url = m.url; f.el.src = m.url; }
       live.add(t.id);
-      setGain(f.el, volume * (a.gain != null ? a.gain : 1));
+      const [fi, fo] = S.acFades(a);
+      let fm = 1;
+      if (fi && frame - a.start < fi) fm = Math.max(0, (frame - a.start) / fi);
+      if (fo && S.acEnd(a) - frame < fo) fm = Math.min(fm, Math.max(0, (S.acEnd(a) - frame) / fo));
+      setGain(f.el, volume * (a.gain != null ? a.gain : 1) * fm);
       drive(f.el, S.acSrcTime(a, frame), rate * (a.rate || 1));
     }
     for (const [tid, f] of freeEls) if (!live.has(tid) && !f.el.paused) { setGain(f.el, 0); f.el.pause(); }
@@ -356,6 +374,7 @@ const P = (() => {
 
   // ---- paused display -------------------------------------------------------
   async function show(frame) {
+    fitBox();
     if (playing) return;
     const token = ++showToken;
     endPartner();
@@ -368,6 +387,12 @@ const P = (() => {
     applyFx(frame);
     const L = S.itemAt(frame);
     if (!L || L.c.type === 'gap') { blank(); msg(L ? 'Gap' : ''); return; }
+    if (L.c.type === 'still') { // drawn on the still layer (titles.js)
+      blank();
+      const im = S.state.images.get(L.c.img);
+      msg(!im ? 'Missing picture' : im.status === 'missing' ? `Missing file: ${im.name}` : im.status === 'error' ? `Can't show ${im.name}` : '');
+      return;
+    }
     const s = S.src(L.c.src);
     if (!usable(s)) { blank(); msg(s ? (s.status === 'missing' ? `Missing file: ${s.name}` : s.proxyPending ? `Preparing preview for ${s.name}…` : `Can't preview ${s.name}`) : ''); return; }
     if (s.proxyPending) { blank(); msg(`Preparing preview for ${s.name}…`); return; }
@@ -521,7 +546,7 @@ const P = (() => {
   function runGap(L, off, token) {
     blank();
     if (!aux.paused) aux.pause();
-    msg(L.c.type === 'gap' ? '' : 'Preview unavailable');
+    msg(L.c.type !== 'clip' ? '' : 'Preview unavailable');
     const t0 = performance.now();
     const fps = S.state.fps ? S.state.fps.value : 30;
     if (cur) { cur.gapT0 = t0; cur.gapOff = off; }

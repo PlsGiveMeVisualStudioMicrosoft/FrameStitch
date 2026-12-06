@@ -1,5 +1,5 @@
 'use strict';
-/* global U, S, FX, TT, T, APP */
+/* global U, S, FX, TT, T, APP, IM */
 
 // Inspector (side panel): edits the selected titles or transition.
 // Sliders and typing change the titles live; one undo step per gesture.
@@ -222,6 +222,81 @@ const INS = (() => {
     );
   }
 
+  // ---- picture overlay ----------------------------------------------------------------------
+  function picOf(t) { return S.state.images.get(t.img) || null; }
+  function imagePanel(ts) {
+    const t = ts[0];
+    const im = picOf(t);
+    const e = im && IM.get(im.path);
+    const W = frameW(), H = frameH();
+    // size: x, y stay the centre
+    const sizeTo = (label, fn) => h('button', { class: 'mini', onclick: () => once((x) => { const p = picOf(x); if (p && p.w) x.w = U.clamp(fn(x, p), 0.005, 3); }, `Picture size: ${label.toLowerCase()}`) }, label);
+    const arOf = (x) => (x.ar > 0 ? x.ar : 1);
+    const posTo = (label, fx, fy) => h('button', { class: 'mini', onclick: () => once((x) => {
+      const L = TT.layout(x, W, H);
+      const hw = L.boxW / W / 2, hh = L.blockH / H / 2, mx = (0.045 * H) / W, my = 0.045;
+      x.x = fx < 0 ? mx + hw : fx > 0 ? 1 - mx - hw : 0.5;
+      x.y = fy < 0 ? my + hh : fy > 0 ? 1 - my - hh : 0.5;
+    }, 'Picture position') }, label);
+    const info = h('div', { class: 'hint' });
+    syncs.push(() => {
+      const x = selTitles()[0];
+      if (!x) return;
+      const L = TT.layout(x, W, H);
+      const p = picOf(x);
+      const pct = p && p.w ? Math.round((100 * L.boxW) / p.w) : null;
+      const soft = p && !p.svg && pct > 100;
+      info.textContent = `${L.boxW} × ${L.blockH} px in the video${pct != null ? ` · ${pct}% of the picture's own size` : ''}${p && p.svg ? ' · vector, sharp at any size' : ''}`
+        + (soft ? '. Bigger than the picture itself, so it looks softer: use a larger file or an SVG for the sharpest result.' : '');
+      info.classList.toggle('warn', !!soft);
+    });
+    const durIn = h('input', { type: 'number', min: 0.04, step: 0.1, class: 'num' });
+    syncs.push(() => { const x = selTitles()[0]; if (x && !focused(durIn)) durIn.value = String(Number((x.len / fps()).toFixed(2))); });
+    durIn.addEventListener('change', () => {
+      const v = Number(durIn.value);
+      if (!(v > 0)) return;
+      const ids = new Set(selTitles().map((x) => x.id));
+      S.edit('Picture duration', () => { for (const x of selTitles()) x.len = Math.max(1, Math.round(v * fps())); S.settleAudioClips(ids); });
+    });
+    const anims = Object.entries(FX.ANIMS).filter(([k]) => k === 'none' || k === 'slide' || k === 'pop');
+    const bad = !im || im.status === 'missing' || im.status === 'error';
+    return h('div', { class: 'ins' },
+      h('div', { class: 'ins-title' }, ts.length > 1 ? `${ts.length} pictures (changes apply to all)` : (im ? im.name : 'Picture')),
+      e && e.thumbUrl ? h('img', { class: 'ins-thumb', src: e.thumbUrl, alt: '' }) : null,
+      bad ? h('div', { class: 'ins-warn' }, `Picture file not found${im ? `: ${im.path}` : ''}`, im ? h('button', { class: 'mini accent', onclick: () => APP.relinkImage(im) }, 'Locate…') : null) : null,
+      section('Size',
+        slider('Width', (x) => x.w, (x, v) => { x.w = U.clamp(v, 0.005, 3); }, { min: 1, max: 200, step: 0.1, scale: 100, digits: 1, unit: '%', title: 'Width of the picture: share of the frame width (it always keeps its shape)' }),
+        h('div', { class: 'ins-presets' },
+          sizeTo('Own size', (x, p) => p.w / W),
+          sizeTo('Fit frame', (x) => Math.min(1, H / arOf(x) / W)),
+          sizeTo('Fill frame', (x) => Math.max(1, H / arOf(x) / W)),
+          sizeTo('Half', (x) => Math.min(0.5, (0.5 * H) / arOf(x) / W))),
+        info,
+        slider('Opacity', (x) => x.opacity, (x, v) => { x.opacity = U.clamp(v, 0, 1); }, { min: 0, max: 100, step: 1, scale: 100, unit: '%' })),
+      section('Position',
+        h('div', { class: 'ins-presets' }, posTo('Centre', 0, 0), posTo('Top left', -1, -1), posTo('Top right', 1, -1), posTo('Bottom left', -1, 1), posTo('Bottom right', 1, 1)),
+        slider('X', (x) => x.x, (x, v) => { x.x = v; }, { min: 0, max: 100, step: 0.1, scale: 100, digits: 1, unit: '%', title: 'Centre of the picture' }),
+        slider('Y', (x) => x.y, (x, v) => { x.y = v; }, { min: 0, max: 100, step: 0.1, scale: 100, digits: 1, unit: '%', title: 'Centre of the picture' }),
+        h('div', { class: 'hint' }, 'Drag the picture in the viewer to move it; drag a corner to resize it (it keeps its shape; Alt resizes from the centre). Sizes snap to the picture\'s own size, the sharpest.')),
+      section('Shadow',
+        check('Shadow', (x) => x.shadow, (x, v) => { x.shadow = v; }, color((x) => x.shadowColor, (x, v) => { x.shadowColor = v; x.shadow = true; })),
+        slider('Opacity', (x) => x.shadowOpacity, (x, v) => { x.shadowOpacity = U.clamp(v, 0, 1); x.shadow = true; }, { min: 0, max: 100, step: 1, scale: 100, unit: '%' }),
+        slider('Softness', (x) => x.shadowBlur, (x, v) => { x.shadowBlur = Math.max(0, v); x.shadow = true; }, { min: 0, max: 100, step: 1, scale: 100, unit: '%' }),
+        slider('Offset X', (x) => x.shadowX, (x, v) => { x.shadowX = v; x.shadow = true; }, { min: -50, max: 50, step: 0.5, scale: 100, digits: 1, unit: '%' }),
+        slider('Offset Y', (x) => x.shadowY, (x, v) => { x.shadowY = v; x.shadow = true; }, { min: -50, max: 50, step: 0.5, scale: 100, digits: 1, unit: '%' })),
+      section('Timing',
+        h('div', { class: 'ins-row' }, h('label', {}, 'Duration'), durIn, h('span', { class: 'unit' }, 's')),
+        slider('Fade in', (x) => x.fadeIn, (x, v) => { x.fadeIn = Math.max(0, v); }, { min: 0, max: 3, step: 0.05, digits: 2, unit: 's' }),
+        slider('Fade out', (x) => x.fadeOut, (x, v) => { x.fadeOut = Math.max(0, v); }, { min: 0, max: 3, step: 0.05, digits: 2, unit: 's' })),
+      section('Animation',
+        select('In', anims, (x) => (x.animIn === 'slide' || x.animIn === 'pop' ? x.animIn : 'none'), (x, v) => { x.animIn = v; }),
+        slider('In time', (x) => x.animInDur, (x, v) => { x.animInDur = Math.max(0.04, v); }, { min: 0.1, max: 4, step: 0.05, digits: 2, unit: 's' }),
+        select('Out', anims, (x) => (x.animOut === 'slide' || x.animOut === 'pop' ? x.animOut : 'none'), (x, v) => { x.animOut = v; }),
+        slider('Out time', (x) => x.animOutDur, (x, v) => { x.animOutDur = Math.max(0.04, v); }, { min: 0.1, max: 4, step: 0.05, digits: 2, unit: 's' }),
+        select('Slide from', [['up', 'Below (moves up)'], ['down', 'Above (moves down)'], ['left', 'Right (moves left)'], ['right', 'Left (moves right)']], (x) => x.slideDir, (x, v) => { x.slideDir = v; })),
+    );
+  }
+
   // ---- transition --------------------------------------------------------------------------
   function transitionPanel(tr) {
     const f = fps();
@@ -282,7 +357,7 @@ const INS = (() => {
 
   function emptyPanel() {
     return h('div', { class: 'ins' },
-      h('div', { class: 'hint' }, 'Select a title or a transition on the timeline to edit it here.'),
+      h('div', { class: 'hint' }, 'Select a title, picture overlay or transition on the timeline to edit it here.'),
       h('div', { class: 'ins-presets' },
         h('button', { class: 'mini accent', onclick: () => APP.run('addTitle') }, 'Add title (T)'),
         h('button', { class: 'mini', onclick: () => APP.run('addTransition') }, 'Add transition (Ctrl+T)')),
@@ -299,7 +374,7 @@ const INS = (() => {
     shown = key;
     syncs = [];
     body.textContent = '';
-    body.appendChild(ts.length ? titlePanel(ts) : tr ? transitionPanel(tr) : emptyPanel());
+    body.appendChild(ts.length ? (ts.every((x) => x.kind === 'image') ? imagePanel(ts) : titlePanel(ts)) : tr ? transitionPanel(tr) : emptyPanel());
     for (const f of syncs) f();
   }
   const refresh = () => render(false);

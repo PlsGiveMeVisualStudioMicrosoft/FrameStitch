@@ -175,10 +175,12 @@ function normalizeItems(items) {
   const out = [];
   for (const it of items) {
     if (it.type === 'gap') {
+      // a gap with `still` ({ file, fmt }: a raw frame) shows that picture instead of black
       if (it.frames > 0) {
         const last = out[out.length - 1];
-        if (last && last.type === 'gap') last.frames += it.frames;
-        else out.push({ type: 'gap', frames: it.frames });
+        const still = it.still && it.still.file ? { file: it.still.file, fmt: it.still.fmt } : null;
+        if (last && last.type === 'gap' && (last.still ? last.still.file : null) === (still ? still.file : null)) last.frames += it.frames;
+        else out.push({ type: 'gap', frames: it.frames, ...(still ? { still } : {}) });
       }
       continue;
     }
@@ -215,6 +217,23 @@ function mergeRanges(list) {
 
 function segDuration(an, a, b) { return frameTime(an, b) - frameTime(an, a); }
 
+// Smart cut: the source the output matches (codec, pixel format): the first clip
+// whose size and frame rate are the project's. Clips that differ from it are
+// re-encoded whole, scaled and cropped to fill the frame; the rest is copied.
+function smartRef(items, sources, s) {
+  const ids = [...new Set(items.filter((i) => i.type === 'clip').map((i) => i.src))].filter((id) => sources[id]);
+  const fits = (v) => (!s.width || (v.width === s.width && v.height === s.height)) && (!s.fps || Math.abs(v.fps.value - s.fps.value) <= 0.01);
+  const id = ids.find((x) => fits(sources[x].info.video)) || ids[0];
+  return id != null ? sources[id].info.video : null;
+}
+function needsConform(v, ref, s) {
+  return v.codec !== ref.codec || normPixFmt(v.pixFmt) !== normPixFmt(ref.pixFmt)
+    || v.width !== (s.width || ref.width) || v.height !== (s.height || ref.height)
+    || Math.abs(v.fps.value - (s.fps || ref.fps).value) > 0.01;
+}
+// scale to fill W x H, cropping what sticks out
+function fillFilters(W, H) { return [`scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos`, `crop=${W}:${H}`, 'setsar=1']; }
+
 // Plan the video parts. Returns { parts, items } where items carry the
 // effective source ranges (keyframe mode widens them), durations and output
 // frame positions (o0, n).
@@ -230,6 +249,7 @@ function plan(itemsIn, sources, settings, effects = {}) {
   const items = normalizeItems(itemsIn);
   const fps = settings.fps; // {num, den, value}
   const useFx = mode !== 'keyframe';
+  const ref = mode === 'smart' ? smartRef(items, sources, settings) : null;
   // output frames of each item
   let o = 0;
   for (const it of items) {
@@ -250,7 +270,8 @@ function plan(itemsIn, sources, settings, effects = {}) {
         it.a = starts.length ? starts[i] : 0;
         it.b = j >= 0 && j < ends.length ? ends[j] : count;
       }
-      const conv = mode === 'reencode' && Math.abs(S.info.video.fps.value - fps.value) > 0.01;
+      it.conform = !!ref && needsConform(S.info.video, ref, settings);
+      const conv = (mode === 'reencode' || it.conform) && Math.abs(S.info.video.fps.value - fps.value) > 0.01;
       it.n = conv ? Math.max(1, Math.round(segDuration(an, it.a, it.b) * fps.value)) : it.b - it.a;
     } else it.n = it.frames;
     it.o0 = o;
@@ -297,7 +318,7 @@ function plan(itemsIn, sources, settings, effects = {}) {
       cuts.sort((a, b) => a - b);
       for (let k = 0; k + 1 < cuts.length; k++) {
         const a = cuts[k], b = cuts[k + 1];
-        if (b > a) parts.push({ kind: 'gap', frames: b - a, dur: (b - a) / fps.value, o0: a, o1: b, item: idx });
+        if (b > a) parts.push({ kind: 'gap', frames: b - a, dur: (b - a) / fps.value, o0: a, o1: b, item: idx, ...(it.still ? { still: it.still } : {}) });
       }
       return;
     }
@@ -308,13 +329,13 @@ function plan(itemsIn, sources, settings, effects = {}) {
     const O = (f) => it.o0 + (f - it.a); // output frame of source frame f (smart / keyframe)
     // effect ranges inside this clip, as output frames
     const forced = R.map((r) => [Math.max(r[0], it.o0), Math.min(r[1], it.o0 + it.n)]).filter((r) => r[1] > r[0]);
-    if (mode === 'reencode') {
-      // split exactly at the effect edges
+    if (mode === 'reencode' || it.conform) {
+      // split exactly at the effect edges (smart cut: a clip that doesn't match is re-encoded whole)
       const cuts = [...new Set([it.o0, ...forced.flat(), it.o0 + it.n])].sort((x, y) => x - y);
       const srcAt = (of) => it.a + Math.round(((of - it.o0) * (it.b - it.a)) / it.n);
       for (let k = 0; k + 1 < cuts.length; k++) {
         if (cuts[k + 1] <= cuts[k]) continue;
-        parts.push({ kind: 'encode', src: it.src, a: srcAt(cuts[k]), b: srcAt(cuts[k + 1]), o0: cuts[k], o1: cuts[k + 1], n: cuts[k + 1] - cuts[k], item: idx });
+        parts.push({ kind: 'encode', src: it.src, a: srcAt(cuts[k]), b: srcAt(cuts[k + 1]), o0: cuts[k], o1: cuts[k + 1], n: cuts[k + 1] - cuts[k], item: idx, conform: it.conform || undefined });
       }
     } else {
       // Where a copied stretch may start (keyframes; open-GOP leading frames are
@@ -372,7 +393,7 @@ function plan(itemsIn, sources, settings, effects = {}) {
   });
   for (const p of parts) {
     if (p.kind === 'gap') continue;
-    p.dur = mode === 'reencode' ? (p.n || p.o1 - p.o0) / fps.value : segDuration(sources[p.src].analysis, p.a, p.b);
+    p.dur = mode === 'reencode' || p.conform ? (p.n || p.o1 - p.o0) / fps.value : segDuration(sources[p.src].analysis, p.a, p.b);
   }
   // join neighbouring parts that contain effects into fx parts
   const out = [];
@@ -655,20 +676,19 @@ class Exporter {
     const q = 0.25 / v.fps.value;
     const vf = [];
     const s = this.job.settings;
-    if (s.mode === 'reencode' && (v.width !== s.width || v.height !== s.height)) {
-      vf.push(`scale=${s.width}:${s.height}:force_original_aspect_ratio=decrease`, `pad=${s.width}:${s.height}:-1:-1:color=black`, 'setsar=1');
-    }
+    const conform = s.mode === 'reencode' || p.conform;
+    if (conform && (v.width !== s.width || v.height !== s.height)) vf.push(...fillFilters(s.width, s.height));
     const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-ss', fmt(frameTime(an, p.a) - q), '-i', S.path,
       '-map', `0:${v.index}`, '-an', '-sn', '-dn', '-frames:v', String(n)];
     if (vf.length) args.push('-vf', vf.join(','));
-    if (s.mode === 'reencode' && Math.abs(v.fps.value - s.fps.value) > 0.01) {
+    if (conform && Math.abs(v.fps.value - s.fps.value) > 0.01) {
       args.push('-r', `${s.fps.num}/${s.fps.den}`);
       args[args.indexOf('-frames:v') + 1] = String(p.n || Math.round(p.dur * s.fps.value));
     } else {
       args.push('-fps_mode', 'passthrough');
     }
     args.push(...encArgs);
-    const conv = s.mode === 'reencode' && Math.abs(v.fps.value - s.fps.value) > 0.01;
+    const conv = conform && Math.abs(v.fps.value - s.fps.value) > 0.01;
     await this.runEncode(args, out, conv ? s.fps : v.fps);
   }
 
@@ -738,7 +758,10 @@ class Exporter {
       const post = isDis(tnext) ? tnext.y : 0;
       const n = sg.o1 - sg.o0 + pre + post;
       const f = [];
-      if (sg.kind === 'gap') {
+      if (sg.kind === 'gap' && sg.still) {
+        const k = input(['-f', 'rawvideo', '-pixel_format', sg.still.fmt, '-video_size', `${W}x${H}`, '-framerate', FR, '-i', sg.still.file]);
+        f.push(`[${k}:v]tpad=stop_mode=clone:stop=${n}`, `trim=end_frame=${n}`, ...cfr, `format=${wf.pix}`);
+      } else if (sg.kind === 'gap') {
         const k = input(['-f', 'lavfi', '-i', `color=c=black:s=${W}x${H}:r=${FR}`]);
         f.push(`[${k}:v]trim=end_frame=${n}`, ...cfr, `format=${wf.pix}`);
       } else {
@@ -746,9 +769,9 @@ class Exporter {
         const v = S.info.video;
         const k = input(['-ss', fmt(frameTime(S.analysis, sg.a - pre) - 0.25 / v.fps.value), '-i', S.path]);
         f.push(`[${k}:${v.index}]setpts=PTS-STARTPTS`);
-        if (s.mode === 'reencode' && Math.abs(v.fps.value - fps.value) > 0.01) f.push(`fps=${FR}`);
+        if ((s.mode === 'reencode' || sg.conform) && Math.abs(v.fps.value - fps.value) > 0.01) f.push(`fps=${FR}`);
         f.push(`trim=end_frame=${n}`, ...cfr);
-        if (v.width !== W || v.height !== H) f.push(`scale=${W}:${H}:force_original_aspect_ratio=decrease`, `pad=${W}:${H}:-1:-1:color=black`, 'setsar=1');
+        if (v.width !== W || v.height !== H) f.push(...fillFilters(W, H));
         f.push(`format=${wf.pix}`);
       }
       // one-sided effects of this clip: B side at its start, A side at its end
@@ -834,13 +857,18 @@ class Exporter {
     await this.runEncode(args, out, fps, { cwd: this.tmp });
   }
 
-  // Black. A long stretch is one short chunk encoded once and then repeated in
-  // the concat list (stream copy), so minutes of black take a second or two.
-  // Returns the list entries for the part.
+  // Black, or a still picture. A long stretch is one short chunk encoded once
+  // and then repeated in the concat list (stream copy), so minutes of black
+  // take a second or two. Returns the list entries for the part.
   async gapPart(p, out, encArgs) {
     const s = this.job.settings;
-    const enc = (frames, file) => this.runEncode(['-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i',
-      `color=c=black:s=${s.width}x${s.height}:r=${s.fps.num}/${s.fps.den}`, '-frames:v', String(frames), ...encArgs], file, s.fps);
+    const FR = `${s.fps.num}/${s.fps.den}`;
+    const src = p.still
+      ? (frames) => ['-f', 'rawvideo', '-pixel_format', p.still.fmt, '-video_size', `${s.width}x${s.height}`, '-framerate', FR, '-i', p.still.file,
+        '-vf', `tpad=stop_mode=clone:stop=${frames},setpts=N/(${FR})/TB,format=${this.wf.pix}`]
+      : () => ['-f', 'lavfi', '-i', `color=c=black:s=${s.width}x${s.height}:r=${FR}`];
+    const enc = (frames, file) => this.runEncode(['-hide_banner', '-nostdin', '-loglevel', 'error', '-y', ...src(frames),
+      '-frames:v', String(frames), ...encArgs], file, s.fps);
     const fdur = s.fps.den / s.fps.num;
     const C = Math.max(1, Math.round(2 * s.fps.value));
     if (p.frames <= 2 * C) { await enc(p.frames, out); return [{ file: out, dur: p.dur }]; }
@@ -894,7 +922,11 @@ class Exporter {
       if (b - a < 1e-6) continue;
       if (a > cur) segs.push({ kind: 'zero', dur: a - cur });
       const rate = c.rate || 1;
-      segs.push({ kind: 'file', path: c.path, map: c.streamIndex != null ? `0:${c.streamIndex}` : '0:a:0', start: c.in + (a - c.start) * rate, dur: b - a, ratio: rate, gain: c.gain != null ? c.gain : 1 });
+      // fades, in seconds from the start of this segment
+      const fi = Math.max(0, (c.fi || 0) - (a - c.start));
+      const foSt = c.start + c.dur - (c.fo || 0) - a;
+      segs.push({ kind: 'file', path: c.path, map: c.streamIndex != null ? `0:${c.streamIndex}` : '0:a:0', start: c.in + (a - c.start) * rate, dur: b - a, ratio: rate, gain: c.gain != null ? c.gain : 1,
+        fi: fi > 1e-4 ? fi : 0, fo: c.fo > 1e-4 ? { st: Math.max(0, foSt), d: c.fo - Math.max(0, -foSt) } : null });
       cur = b;
     }
     if (total > cur) segs.push({ kind: 'zero', dur: total - cur });
@@ -1004,6 +1036,9 @@ class Exporter {
         }
         const af = [`aresample=${SR}:async=1:first_pts=0`];
         if (seg.gain != null && seg.gain !== 1) af.push(`volume=${seg.gain.toFixed(6)}`);
+        const pre = (pos0 || 0) / SR; // drift: decoding starts this much early
+        if (seg.fi) af.push(`afade=t=in:st=${fmt(pre)}:d=${fmt(seg.fi)}`);
+        if (seg.fo && seg.fo.d > 1e-4) af.push(`afade=t=out:st=${fmt(pre + seg.fo.st)}:d=${fmt(seg.fo.d)}`);
         af.push('apad', `atrim=end_sample=${inSamples}`);
         const limiter = new Limiter(n * bytesPer);
         const env = regions.length ? new Envelope(regions, written, CH) : null;
@@ -1069,9 +1104,15 @@ class Exporter {
     await fs.promises.mkdir(this.tmp, { recursive: true });
     const srcIds = [...new Set(job.items.filter((i) => i.type === 'clip').map((i) => i.src))];
     if (!srcIds.length) throw new Error('The timeline is empty');
-    const ref = job.sources[srcIds[0]].info.video;
+    const ref = (s.mode === 'smart' && smartRef(job.items, job.sources, s)) || job.sources[srcIds[0]].info.video;
 
-    if (s.mode !== 'reencode') {
+    if (s.mode === 'smart') {
+      for (const id of srcIds) {
+        const v = job.sources[id].info.video;
+        if (needsConform(v, ref, s)) this.log(`${job.sources[id].info.name} (${v.codec} ${v.width}x${v.height} ${v.fps.value.toFixed(2)} fps) doesn't match the output: its clips are re-encoded, scaled and cropped to fill the frame`);
+      }
+    }
+    if (s.mode === 'keyframe') {
       for (const id of srcIds) {
         const v = job.sources[id].info.video;
         const diff = [];
@@ -1079,8 +1120,10 @@ class Exporter {
         if (v.width !== ref.width || v.height !== ref.height) diff.push('resolution');
         if (normPixFmt(v.pixFmt) !== normPixFmt(ref.pixFmt)) diff.push('pixel format');
         if (Math.abs(v.fps.value - ref.fps.value) > 0.01) diff.push('frame rate');
-        if (diff.length) throw new Error(`${job.sources[id].info.name} has a different ${diff.join(', ')} than the first clip. Use "Re-encode" mode to combine files with different settings.`);
+        if (diff.length) throw new Error(`${job.sources[id].info.name} has a different ${diff.join(', ')} than the first clip. Lossless copy can't change that; use Smart cut (it re-encodes just those clips).`);
       }
+    }
+    if (s.mode !== 'reencode') {
       if (!SMART_CODECS.has(ref.codec)) throw new Error(`Smart cut and lossless copy support H.264, HEVC and AV1; this video is ${ref.codec}. Use "Re-encode everything".`);
     }
     s.width = s.width || ref.width;
@@ -1164,7 +1207,7 @@ class Exporter {
         } else if (p.kind === 'fx') {
           await w.fxPart(p, out, fxArgs);
         } else {
-          gapFiles = await w.gapPart(p, out, encArgs);
+          gapFiles = await w.gapPart(p, out, p.still ? fxArgs : encArgs);
         }
         if (this.pf.fmt === 'mpegts') reorder = Math.max(reorder, (w.lastPk || await packetInfo(out, this.signal)).depth);
         files[i] = gapFiles || [{ file: out, dur: p.dur }];

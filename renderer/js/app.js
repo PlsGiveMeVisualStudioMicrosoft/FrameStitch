@@ -1,12 +1,12 @@
 'use strict';
-/* global U, S, P, T, UI, TT, INS, FX */
+/* global U, S, P, T, UI, TT, INS, FX, IM */
 
 const APP = (() => {
   const st = S.state;
   let exporting = false;
   let scanTask = null;
   let kHeld = false;
-  let titleClipboard = null; // copied titles: [{ ...title, off }]
+  let clipboard = null; // copied clips and titles: { video, audio, titles, ... }
   const analysisQueue = [];
   let analyzing = false;
   const RECOVERY_KEY = 'framestitch:recovery';
@@ -25,20 +25,27 @@ const APP = (() => {
     return bad.map((b) => `${U.basename(b.p)}: ${b.e ? b.e.message : 'no video or audio'}`).join('\n');
   }
 
-  async function addFiles(paths, { sort = true } = {}) {
+  // toTimeline: false = only into the Media panel (files dropped on it)
+  async function addFiles(paths, { sort = true, toTimeline = true } = {}) {
     paths = paths.filter(Boolean);
     const proj = paths.find((p) => /\.fsproj$/i.test(p));
     if (proj) { openProject(proj); return; }
-    const cand = paths.filter((p) => VIDEO_RE.test(p) || AUDIO_RE.test(p));
-    if (paths.length - cand.length) U.toast(`Skipped ${paths.length - cand.length} file(s) that don't look like video or audio.`);
-    const known = new Set([...st.sources.values(), ...st.audios.values()].map((x) => x.path));
+    const cand = paths.filter((p) => VIDEO_RE.test(p) || AUDIO_RE.test(p) || IM.isImage(p));
+    if (paths.length - cand.length) U.toast(`Skipped ${paths.length - cand.length} file(s) that don't look like video, audio or pictures.`);
+    const known = new Set([...st.sources.values(), ...st.audios.values(), ...st.images.values()].map((x) => x.path));
     const fresh = cand.filter((p) => !known.has(p));
     if (cand.length - fresh.length) U.toast(`${cand.length - fresh.length} file(s) are already in the project.`);
     if (!fresh.length) return;
     const before = S.takeSnapshot();
     U.$('#status-left').textContent = `Reading ${fresh.length} file(s)…`;
-    const probed = await probeAll(fresh);
+    const imgPaths = fresh.filter((p) => IM.isImage(p));
+    const [probed, imgs] = await Promise.all([probeAll(fresh.filter((p) => !IM.isImage(p))),
+      Promise.all(imgPaths.map(async (p) => { const im = { id: U.uid('i'), path: p, name: U.basename(p), status: 'loading' }; await loadImage(im); return im; }))]);
     U.$('#status-left').textContent = '';
+    const badImg = imgs.filter((im) => im.status !== 'ready');
+    if (badImg.length) U.toast(`Could not add:\n${badImg.map((im) => `${im.name}: ${im.error || 'unreadable'}`).join('\n')}`, { error: true });
+    const newImg = imgs.filter((im) => im.status === 'ready');
+    for (const im of newImg) st.images.set(im.id, im);
     const vids = probed.filter((x) => x.r && x.r.info.video);
     const auds = probed.filter((x) => x.r && !x.r.info.video && x.r.info.audio.length);
     const bad = probed.filter((x) => !x.r || (!x.r.info.video && !x.r.info.audio.length));
@@ -51,10 +58,22 @@ const APP = (() => {
       return a;
     });
     const wasEmpty = S.total === 0;
-    for (const sx of newSrc) st.clips.push({ id: U.uid(), type: 'clip', src: sx.id, in: 0, out: sx.frameCount });
-    S.pushUndo(`Import ${newSrc.length + newAud.length} file${newSrc.length + newAud.length > 1 ? 's' : ''}`, before);
+    if (toTimeline) {
+      // videos and pictures (full-screen stills) go on the end of V1, in name order
+      const add = newSrc.map((sx) => ({ name: sx.name, c: { id: U.uid(), type: 'clip', src: sx.id, in: 0, out: sx.frameCount } }));
+      if (st.fps) for (const im of newImg) add.push({ name: im.name, c: { id: U.uid(), type: 'still', img: im.id, len: stillLen() } });
+      if (sort) add.sort((a, b) => U.naturalCompare(a.name, b.name));
+      for (const x of add) st.clips.push(x.c);
+      if (newImg.length && !st.fps) U.toast(`${newImg.length} picture${newImg.length > 1 ? 's are' : ' is'} in the Media panel. Add a video first: the project takes its size and frame rate from it.`);
+      else if (newImg.length) U.toast(`Picture${newImg.length > 1 ? 's' : ''} added as full-screen still${newImg.length > 1 ? 's' : ''}. For an overlay (logo, picture-in-picture), drag from the Media panel above the video track.`);
+    } else {
+      if (newSrc.length) U.toast(`${newSrc.length} video${newSrc.length > 1 ? 's are' : ' is'} in the Media panel. Drag onto the timeline to use.`);
+      if (newImg.length) U.toast(`${newImg.length} picture${newImg.length > 1 ? 's are' : ' is'} in the Media panel. Drag onto the video track (full screen) or above it (overlay).`);
+    }
+    const nNew = newSrc.length + newAud.length + newImg.length;
+    S.pushUndo(`Import ${nNew} file${nNew > 1 ? 's' : ''}`, before);
     S.emit('sources');
-    if (newSrc.length && (wasEmpty || T.fitted)) T.zoomFit();
+    if (toTimeline && (newSrc.length || (newImg.length && st.fps)) && (wasEmpty || T.fitted)) T.zoomFit();
     for (const sx of newSrc) queueAnalysis(sx);
     for (const a of newAud) prepareAudioFile(a);
     if (newAud.length) U.toast(`${newAud.length} audio file${newAud.length > 1 ? 's are' : ' is'} in the Media panel. Drag onto the timeline to use.`);
@@ -187,9 +206,81 @@ const APP = (() => {
     T.invalidate();
   }
 
+  // ---- pictures ------------------------------------------------------------------------
+  const STILL_SEC = 5;
+  function stillLen() { return Math.max(1, Math.round(STILL_SEC * S.fpsV())); }
+  // decode a picture file; fills in its size. false when it can't be read.
+  async function loadImage(im) {
+    const e = await IM.ensure(im.path);
+    if (e && e.status === 'ready') { Object.assign(im, { w: e.w, h: e.h, svg: e.svg, size: e.size, status: 'ready', error: null }); S.emit('sources'); return true; }
+    im.status = e ? e.status : 'error';
+    im.error = e ? e.error : 'unreadable';
+    S.emit('sources');
+    return false;
+  }
+  // an overlay on a text track: the picture's own pixel size (the sharpest), at
+  // most half the frame width / 60% of its height; SVGs (vector) a third of the width
+  function overlayProps(im, start, len) {
+    const W = st.width || 1920, H = st.height || 1080;
+    const ar = im.h / im.w;
+    let w = im.svg ? W / 3 : im.w;
+    w = Math.max(16, Math.min(w, W * 0.5, (H * 0.6) / ar));
+    return { kind: 'image', img: im.id, text: im.name, ar, w: w / W, x: 0.5, y: 0.5, start, len, opacity: 1, fadeIn: 0.3, fadeOut: 0.3, animIn: 'none', animOut: 'none', shadow: false };
+  }
+  function placeOverlay(id, frame, trackId, newTrack) {
+    const im = st.images.get(id);
+    if (!im || im.status !== 'ready') return;
+    if (!st.fps) { U.toast('Add a video first: the project takes its size and frame rate from it.'); return; }
+    const len = stillLen();
+    let tid = null;
+    S.edit('Add picture overlay', () => {
+      const k = newTrack ? S.addTextTrack() : S.textTrackFor(frame, frame + len, trackId);
+      const t = S.addTitle({ ...overlayProps(im, frame, len), track: k.id });
+      tid = t.id;
+      st.selection.clear();
+      st.selection.add(tid);
+    });
+    S.emit('selection');
+    UI.showTab('inspector');
+    TT.redraw();
+    if (st.playhead < frame || st.playhead >= frame + len) S.setPlayhead(frame + Math.round(0.3 * S.fpsV()));
+  }
+  function addOverlay(id) { placeOverlay(id, st.playhead, null, false); }
+  function appendStill(id) {
+    if (!st.fps) { U.toast('Add a video first: the project takes its size and frame rate from it.'); return; }
+    S.edit('Add picture', () => !!S.insertStillAt(id, st.clips.length, stillLen()));
+    T.ensureVisible(S.total - 1);
+  }
+  function removeImage(id) {
+    if (st.clips.some((c) => c.type === 'still' && c.img === id) || st.tclips.some((t) => t.kind === 'image' && t.img === id)) { U.toast('This picture is used on the timeline.'); return; }
+    S.edit('Remove file', () => st.images.delete(id));
+  }
+  async function relinkImage(im) {
+    const p = await window.api.invoke('dialog:locate', im.name);
+    if (!p) return;
+    IM.forget(im.path);
+    im.path = p;
+    im.name = U.basename(p);
+    im.status = 'loading';
+    S.emit('sources');
+    if (!(await loadImage(im))) U.toast(`${im.name}: ${im.error}`, { error: true });
+    S.setDirty(true);
+    T.invalidate();
+    TT.redraw();
+  }
+
   // ---- drag from the Media panel onto the timeline ---------------------------------
-  // what: { kind: 'video'|'audio', id }, where: { lane: 'v'|'free'|'new', trackId, frame, index }
+  // what: { kind: 'video'|'audio'|'image', id }, where: { lane: 'v'|'free'|'new'|'text'|'tnew', trackId, frame, index }
   function dropMedia(what, where) {
+    if (what.kind === 'image') {
+      const im = st.images.get(what.id);
+      if (!im || im.status !== 'ready') return;
+      if (where.lane === 'text' || where.lane === 'tnew') { placeOverlay(im.id, where.frame, where.trackId, where.lane === 'tnew'); return; }
+      if (!st.fps) { U.toast('Add a video first: the project takes its size and frame rate from it.'); return; }
+      if (where.index == null) S.edit('Place picture', () => !!S.placeStillAt(im.id, where.frame, stillLen()));
+      else S.edit('Insert picture', () => !!S.insertStillAt(im.id, where.index, stillLen()));
+      return;
+    }
     if (what.kind === 'video') {
       const sx = S.src(what.id);
       if (!sx || !sx.info) return;
@@ -200,7 +291,8 @@ const APP = (() => {
           return !!S.addAudioClip({ track: tid, kind: 'src', ref: sx.id, stream: 0, start: Math.max(0, where.frame), in: S.srcTime(sx, 0) });
         });
       } else {
-        S.edit('Insert clip', () => !!S.insertSourceAt(sx.id, where.index));
+        if (where.index == null) S.edit('Place clip', () => !!S.placeSourceAt(sx.id, where.frame));
+        else S.edit('Insert clip', () => !!S.insertSourceAt(sx.id, where.index));
       }
       return;
     }
@@ -391,11 +483,14 @@ const APP = (() => {
     st.width = j.width || 0;
     st.height = j.height || 0;
     st.snap = j.snap !== false;
+    st.ripple = j.ripple !== false;
     st.detectOpts = { ...st.detectOpts, ...(j.detectOpts || {}) };
     st.exportSettings = j.exportSettings || null;
     const srcs = (j.sources || []).map((x) => S.addSource({ id: x.id, path: x.path, name: U.basename(x.path), color: x.color, status: 'probing', sync: x.sync || null }));
     for (const x of j.externals || []) st.externals.set(x.id, { id: x.id, path: x.path, name: U.basename(x.path), status: 'probing' });
     for (const x of j.audios || []) st.audios.set(x.id, { id: x.id, path: x.path, name: U.basename(x.path), status: 'probing' });
+    for (const x of j.images || []) st.images.set(x.id, { id: x.id, path: x.path, name: U.basename(x.path), status: 'loading' });
+    const imagesLoaded = Promise.all([...st.images.values()].map(loadImage));
     st.mute = { cam: [], ext: false, ...(j.mute || {}) };
     st.atracks = j.atracks || [];
     st.aclips = j.aclips || [];
@@ -405,7 +500,7 @@ const APP = (() => {
     const fontsLoaded = Promise.all(fontPaths.map((p) => TT.ensureFont(p)));
     await Promise.all([...srcs.map(probeSource), ...[...st.externals.values(), ...st.audios.values()].map(probeExternal)]);
     for (const x of [...st.externals.values(), ...st.audios.values()]) if (x.info) prepareAudioFile(x);
-    st.clips = (j.clips || []).filter((c) => c.type === 'gap' || st.sources.has(c.src));
+    st.clips = (j.clips || []).filter((c) => c.type === 'gap' || (c.type === 'still' ? st.images.has(c.img) : st.sources.has(c.src)));
     // until analysis finishes, trust the frame counts the project was saved with
     for (const s of srcs) {
       if (!s.info) continue;
@@ -426,6 +521,9 @@ const APP = (() => {
     const missing = srcs.filter((s) => s.status === 'missing');
     if (missing.length) U.toast(`${missing.length} file(s) could not be found. Use "Locate…" in the Media panel.`, { error: true });
     P.refresh();
+    const il = await imagesLoaded;
+    const badI = [...st.images.values()].filter((x, i) => !il[i]);
+    if (badI.length) U.toast(`${badI.length} picture(s) could not be found:\n${badI.map((x) => x.path).join('\n')}\nUse "Locate…" under Pictures in the Media panel.`, { error: true });
     const fl = await fontsLoaded;
     const badF = fl.filter((f) => f && f.status !== 'ready');
     if (badF.length) U.toast(`${badF.length} font file(s) used by titles could not be found:\n${badF.map((f) => f.path).join('\n')}\nUse "Locate…" under Fonts in the Media panel.`, { error: true });
@@ -492,8 +590,8 @@ const APP = (() => {
       if (t.edge === 'in') trIn.set(t.clip, { type: t.type, x: t.x, y: t.y, two: t.twoSided });
       else trOut.set(t.clip, { type: t.type, x: t.x });
     }
-    const items = S.layout.map((L) => (L.c.type === 'gap'
-      ? { type: 'gap', frames: L.len }
+    const items = S.layout.map((L) => (L.c.type !== 'clip'
+      ? { type: 'gap', frames: L.len, ...(L.c.type === 'still' ? { stillImg: L.c.img } : {}) }
       : { type: 'clip', src: S.src(L.c.src).path, a: L.c.in, b: L.c.out, gain: L.c.gain != null ? L.c.gain : 1, unlinked: !!L.c.unlinked,
         tin: trIn.get(L.c.id) || null, tout: trOut.get(L.c.id) || null }));
     // audible audio / visible titles that run on past the video: black until they end
@@ -527,7 +625,8 @@ const APP = (() => {
       clips: st.aclips.filter((a) => a.track === t.id).map((a) => {
         const m = S.mediaOf(a);
         if (!m || !m.path) return null;
-        return { path: m.path, streamIndex: m.streamIndex, start: a.start / fps, dur: a.len / fps, in: a.in, rate: a.rate || 1, gain: a.gain != null ? a.gain : 1 };
+        const [fi, fo] = S.acFades(a);
+        return { path: m.path, streamIndex: m.streamIndex, start: a.start / fps, dur: a.len / fps, in: a.in, rate: a.rate || 1, gain: a.gain != null ? a.gain : 1, fi: fi / fps, fo: fo / fps };
       }).filter(Boolean),
     })).filter((t) => t.clips.length);
     return { items, output, audio, sync, free, titles, titleList, settings: { ...rest, fps: st.fps, width: st.width, height: st.height } };
@@ -633,6 +732,71 @@ const APP = (() => {
   }
   function needTimeline() { if (!S.total) { U.toast('Add some videos first: drag them onto the window.'); return false; } return true; }
 
+  // ---- reverse clips ----------------------------------------------------------------
+  // a source for a file made by the app (e.g. a reversed copy), without adding a clip
+  async function sourceFor(p) {
+    const known = [...st.sources.values()].find((x) => x.path === p);
+    if (known) return known;
+    const r = await U.call('media:probe', p);
+    const sx = S.addSource({ id: U.uid('s'), path: p, name: U.basename(p), status: 'queued' });
+    applyProbe(sx, r);
+    S.emit('sources');
+    queueAnalysis(sx);
+    return sx;
+  }
+  let reversing = false;
+  async function reverseClips() {
+    if (reversing) { U.toast('A clip is already being reversed.'); return; }
+    let targets = S.layout.filter((L) => L.c.type === 'clip' && st.selection.has(L.c.id));
+    if (!targets.length) { const L = S.layout[S.indexAt(ph())]; if (L && L.c.type === 'clip') targets = [L]; }
+    if (!targets.length) { U.toast('Select a video clip (or put the playhead on one) first.'); return; }
+    reversing = true;
+    try { for (const L of targets) await reverseOne(L.c.id); } finally { reversing = false; }
+  }
+  async function reverseOne(id) {
+    const c = st.clips.find((x) => x.id === id);
+    if (!c || c.type !== 'clip') return;
+    const drop = () => { st.aclips = st.aclips.filter((q) => !(q.lk && q.lk.id === id)); }; // matched mic audio doesn't fit any more
+    // a reversed clip: back to the original
+    if (c.rev && S.src(c.rev.src)) {
+      S.edit('Reverse clip', () => {
+        const x = st.clips.find((y) => y.id === id);
+        if (!x || !x.rev) return false;
+        const { src: o, a, b } = x.rev;
+        const ni = U.clamp(b - x.out, a, b), no = U.clamp(b - x.in, a, b);
+        drop();
+        x.src = o; x.in = ni; x.out = Math.max(ni + 1, no);
+        delete x.rev;
+        return true;
+      });
+      status('Clip plays forwards again');
+      return;
+    }
+    const s = S.src(c.src);
+    if (!s || s.status !== 'ready') { U.toast('Wait until the clip\'s file has finished analyzing, then try again.'); return; }
+    const a = c.in, b = c.out;
+    const label = `Reversing ${s.name}`;
+    U.$('#status-left').textContent = `${label}…`;
+    let r;
+    try {
+      r = await U.task('clip:reverse', { file: s.path, a, b }, (p) => { U.$('#status-left').textContent = `${label}… ${Math.round((p.progress || 0) * 100)}%`; });
+    } catch (e) {
+      U.$('#status-left').textContent = '';
+      if (!e.cancelled) U.toast(`Reverse failed: ${e.message}`, { error: true });
+      return;
+    }
+    const rs = await sourceFor(r.path);
+    S.edit('Reverse clip', () => {
+      const x = st.clips.find((y) => y.id === id);
+      if (!x) return false;
+      drop();
+      x.rev = { src: x.src, a, b };
+      x.src = rs.id; x.in = 0; x.out = b - a;
+      return true;
+    });
+    status('Clip reversed');
+  }
+
   function status(msg) {
     U.$('#status-left').textContent = msg;
     clearTimeout(status.t);
@@ -646,6 +810,7 @@ const APP = (() => {
     import: async () => addFiles(await window.api.invoke('dialog:openMedia')),
     export: () => { if (exporting) { U.toast('An export is already running.'); return; } P.stop(); UI.exportDialog(); },
     scan: () => { if (scanTask) return; UI.scanDialog(); },
+    reverseClip: () => reverseClips(),
     help: UI.helpDialog,
     selftest: () => UI.selfTestDialog(),
     ffmpegSetup: () => UI.ffmpegSetupDialog(),
@@ -733,37 +898,79 @@ const APP = (() => {
       if (t && t.short) status(`Transition shortened to ${t.x + t.y} frames: the clips don't have more frames past the cut`);
     },
     copy: () => {
-      const ts = st.tclips.filter((t) => st.selection.has(t.id));
-      if (!ts.length) { status('Select titles to copy'); return; }
-      const t0 = Math.min(...ts.map((t) => t.start));
-      const z = (t) => st.ttracks.findIndex((k) => k.id === t.track);
-      const z0 = Math.min(...ts.map(z));
-      titleClipboard = ts.map((t) => ({ ...JSON.parse(JSON.stringify(t)), off: t.start - t0, dz: z(t) - z0 }));
-      status(`Copied ${ts.length} title${ts.length > 1 ? 's' : ''}`);
+      const sel = st.selection;
+      const ts = st.tclips.filter((t) => sel.has(t.id));
+      const as = st.aclips.filter((a) => sel.has(a.id) && !a.lk);
+      const vs = S.layout.filter((L) => sel.has(L.c.id) && L.c.type !== 'gap');
+      if (!ts.length && !as.length && !vs.length) { status('Select clips or titles to copy'); return false; }
+      const t0 = Math.min(...ts.map((t) => t.start), ...as.map((a) => a.start), ...vs.map((L) => L.start));
+      const zt = (t) => st.ttracks.findIndex((k) => k.id === t.track);
+      const za = (a) => st.atracks.findIndex((k) => k.id === a.track);
+      const zt0 = ts.length ? Math.min(...ts.map(zt)) : 0, za0 = as.length ? Math.min(...as.map(za)) : 0;
+      const dup = (x) => JSON.parse(JSON.stringify(x));
+      clipboard = {
+        titles: ts.map((t) => ({ ...dup(t), off: t.start - t0, dz: zt(t) - zt0 })),
+        audio: as.map((a) => ({ ...dup(a), off: a.start - t0, dz: za(a) - za0 })),
+        aTrack: za0,
+        video: vs.map((L) => (L.c.type === 'still' ? { type: 'still', img: L.c.img, len: L.c.len } : { src: L.c.src, in: L.c.in, out: L.c.out, gain: L.c.gain, unlinked: L.c.unlinked, rev: L.c.rev ? dup(L.c.rev) : undefined })),
+        vOff: vs.length ? vs[0].start - t0 : 0,
+      };
+      const n = ts.length + as.length + vs.length;
+      status(`Copied ${n} item${n > 1 ? 's' : ''}`);
+      return true;
     },
     cut: () => {
-      commands.copy();
-      const ids = new Set(st.tclips.filter((t) => st.selection.has(t.id) && !(S.track(t.track) || {}).locked).map((t) => t.id));
-      if (ids.size) S.edit('Cut titles', () => S.deleteTitles(ids));
+      if (!commands.copy()) return;
+      const sel = new Set(st.selection);
+      const free = (k) => !(S.track(k) || {}).locked;
+      const aud = new Set(st.aclips.filter((a) => sel.has(a.id) && !a.lk && free(a.track)).map((a) => a.id));
+      const tit = new Set(st.tclips.filter((t) => sel.has(t.id) && free(t.track)).map((t) => t.id));
+      const vid = new Set(S.layout.filter((L) => sel.has(L.c.id) && L.c.type !== 'gap').map((L) => L.c.id));
+      S.edit('Cut', () => {
+        const r = S.removeTransitions(sel);
+        const a = S.deleteAudioClips(aud);
+        const t = S.deleteTitles(tit);
+        const v = vid.size ? S.rippleDeleteIds(vid) : false;
+        return a || t || v || r;
+      });
     },
     paste: () => {
-      if (!titleClipboard || !titleClipboard.length) { status('Nothing to paste: copy a title first (Ctrl+C)'); return; }
+      const cb = clipboard;
+      if (!cb || !(cb.titles.length || cb.audio.length || cb.video.length)) { status('Nothing to paste: select clips or titles and press Ctrl+C first'); return; }
       const p = ph();
       const ids = [];
-      S.edit('Paste titles', () => {
-        // the lowest text track where all pasted titles fit, keeping their stacking
-        const maxDz = Math.max(...titleClipboard.map((c) => c.dz));
-        let base = 0;
-        const fits = (b) => titleClipboard.every((c) => { const k = st.ttracks[b + c.dz]; return !k || (!k.locked && S.textTrackHasSpace(k.id, p + c.off, p + c.off + c.len)); });
-        while (!fits(base)) base++;
-        while (st.ttracks.length < base + maxDz + 1) S.addTextTrack();
-        for (const c of titleClipboard) {
-          const { id, off, dz, track, start, kind, ...props } = c;
-          const t = S.addTitle({ ...props, start: p + off, track: st.ttracks[base + dz].id });
-          ids.push(t.id);
+      S.edit('Paste', () => {
+        // video first: with Ripple on it pushes everything after the playhead along
+        if (cb.video.length) for (const c of S.pasteClipsAt(p + cb.vOff, cb.video) || []) ids.push(c.id);
+        // audio: on the copied track if there's room there, else the next one down
+        if (cb.audio.length) {
+          const maxDz = Math.max(...cb.audio.map((c) => c.dz));
+          let base = Math.max(0, cb.aTrack);
+          const fits = (b) => cb.audio.every((c) => { const k = st.atracks[b + c.dz]; return !k || (!k.locked && S.trackHasSpace(k.id, p + c.off, p + c.off + c.len)); });
+          while (!fits(base)) base++;
+          while (st.atracks.length < base + maxDz + 1) S.addTrack();
+          for (const c of cb.audio) {
+            const { id, off, dz, track, start, lk, ...props } = c;
+            const a = S.addAudioClip({ ...JSON.parse(JSON.stringify(props)), start: p + off, track: st.atracks[base + dz].id });
+            if (a) ids.push(a.id);
+          }
+        }
+        // titles: the lowest text track where all of them fit, keeping their stacking
+        if (cb.titles.length) {
+          const maxDz = Math.max(...cb.titles.map((c) => c.dz));
+          let base = 0;
+          const fits = (b) => cb.titles.every((c) => { const k = st.ttracks[b + c.dz]; return !k || (!k.locked && S.textTrackHasSpace(k.id, p + c.off, p + c.off + c.len)); });
+          while (!fits(base)) base++;
+          while (st.ttracks.length < base + maxDz + 1) S.addTextTrack();
+          for (const c of cb.titles) {
+            const { id, off, dz, track, start, ...props } = c;
+            const t = S.addTitle({ ...JSON.parse(JSON.stringify(props)), start: p + off, track: st.ttracks[base + dz].id });
+            ids.push(t.id);
+          }
         }
         st.selection.clear();
         for (const id of ids) st.selection.add(id);
+        return ids.length > 0;
       });
       TT.redraw();
     },
@@ -778,7 +985,8 @@ const APP = (() => {
         const sel = new Set(st.selection);
         const aud = new Set([...sel].filter((id) => { const a = S.aclip(id); return a && !(S.track(a.track) || {}).locked; }));
         const tit = new Set([...sel].filter((id) => { const a = S.tclip(id); return a && !(S.track(a.track) || {}).locked; }));
-        S.edit('Delete', () => { const r = S.removeTransitions(sel); const v = S.rippleDeleteIds(sel); const a = S.deleteAudioClips(aud); const t = S.deleteTitles(tit); return v || a || t || r; });
+        // selected audio / titles go first, whole, before the video ripple can cut them
+        S.edit('Delete', () => { const r = S.removeTransitions(sel); const a = S.deleteAudioClips(aud); const t = S.deleteTitles(tit); const v = S.rippleDeleteIds(sel); return v || a || t || r; });
         return;
       }
       U.toast('Select a clip, or mark a range with I and O, then press Delete.');
@@ -806,6 +1014,10 @@ const APP = (() => {
     selectAll: () => { st.clips.forEach((c) => st.selection.add(c.id)); st.aclips.forEach((a) => st.selection.add(a.id)); st.tclips.forEach((a) => st.selection.add(a.id)); S.emit('selection'); T.invalidate(); },
     deselect: () => { st.selection.clear(); S.emit('selection'); T.invalidate(); },
     toggleSnap: () => { st.snap = !st.snap; updateSnapBtn(); T.invalidate(); status(`Snapping ${st.snap ? 'on' : 'off'}`); },
+    toggleRipple: () => {
+      st.ripple = !st.ripple; updateSnapBtn(); T.invalidate(); S.setDirty(true);
+      status(st.ripple ? 'Ripple on: edits push the clips and audio after them' : 'Ripple off: everything stays where it is, empty spots are black');
+    },
     zoomIn: () => T.zoomBy(1.6),
     zoomOut: () => T.zoomBy(1 / 1.6),
     zoomFit: () => T.zoomFit(),
@@ -835,6 +1047,7 @@ const APP = (() => {
     'Ctrl+KeyZ': 'undo', 'Ctrl+Shift+KeyZ': 'redo', 'Ctrl+KeyY': 'redo',
     'Ctrl+KeyA': 'selectAll', 'Escape': 'deselect', 'Ctrl+Shift+KeyA': 'deselect',
     'KeyN': 'toggleSnap',
+    'KeyR': 'toggleRipple',
     'KeyT': 'addTitle', 'Ctrl+KeyT': 'addTransition',
     'Ctrl+KeyC': 'copy', 'Ctrl+KeyX': 'cut', 'Ctrl+KeyV': 'paste',
     'Equal': 'zoomIn', 'NumpadAdd': 'zoomIn', 'Ctrl+Equal': 'zoomIn',
@@ -867,7 +1080,7 @@ const APP = (() => {
   }
 
   // ---- UI updates -------------------------------------------------------------------
-  function updateSnapBtn() { U.$('#btn-snap').classList.toggle('on', st.snap); }
+  function updateSnapBtn() { U.$('#btn-snap').classList.toggle('on', st.snap); U.$('#btn-ripple').classList.toggle('on', st.ripple !== false); }
 
   function updateInfo() {
     const fps = st.fps ? st.fps.value : 30;
@@ -956,12 +1169,20 @@ const APP = (() => {
           try { what = JSON.parse(e.dataTransfer.getData('application/x-framestitch')); } catch (_) {}
           if (what) addRecordingFromMedia(what);
         }
+        // a picture dragged onto the viewer: an overlay at the playhead
+        else if (e.target && e.target.closest && e.target.closest('#screen')) {
+          let what = null;
+          try { what = JSON.parse(e.dataTransfer.getData('application/x-framestitch')); } catch (_) {}
+          if (what && what.kind === 'image') addOverlay(what.id);
+        }
         return;
       }
       const paths = [...e.dataTransfer.files].map((f) => window.api.pathForFile(f)).filter(Boolean);
       if (!paths.length) return;
       // dropped on the Match audio tab: these are mic/phone recordings to match
       if (e.target && e.target.closest && e.target.closest('#tab-audio')) addExternals(paths);
+      // dropped on the Media panel: just add them there
+      else if (e.target && e.target.closest && e.target.closest('#bin')) addFiles(paths, { toTimeline: false });
       else addFiles(paths);
     });
   }
@@ -991,6 +1212,7 @@ const APP = (() => {
     const fontsKey = () => [...new Set(st.tclips.map((t) => t.fontPath).filter(Boolean))].map((p) => { const f = TT.fontEntry(p); return `${p}:${f ? f.status : ''}`; }).join('|');
     const binFonts = U.debounce(() => { const k = fontsKey(); if (k !== fontKey) { fontKey = k; UI.renderBin(); } }, 50);
     TT.onChange(() => { TT.redraw(); T.invalidate(); binFonts(); });
+    IM.onChange(() => { TT.redraw(); T.invalidate(); UI.renderBin(); });
     TT.systemFonts();
 
     U.$$('[data-cmd]').forEach((el) => el.addEventListener('click', (e) => { e.currentTarget.blur(); run(el.dataset.cmd); }));
@@ -1074,7 +1296,7 @@ const APP = (() => {
     refreshFfmpegStatus, init, run, addFiles, appendSource, removeSource, relink, buildJob, setExporting,
     runScan, cancelScan, focusDetection, cutDetections, clearDetections, loadProjectData,
     runSync, removeExternal, relinkExternal, nudgeSync, unlinkSync, resync, toggleMute, toggleLock,
-    addExternals, removeAudio, dropMedia, locateFont,
+    addExternals, removeAudio, dropMedia, locateFont, appendStill, addOverlay, removeImage, relinkImage,
   };
 })();
 

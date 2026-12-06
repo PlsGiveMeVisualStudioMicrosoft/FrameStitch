@@ -1,5 +1,5 @@
 'use strict';
-/* global U, S, FX, P */
+/* global U, S, FX, P, IM */
 
 // Titles: fonts, layout and drawing. The same code draws the preview (vector
 // text at screen resolution, over the video) and the export images (vector
@@ -112,7 +112,17 @@ const TT = (() => {
   const layoutCache = new Map();
   const graphemes = (s) => (Intl.Segmenter ? [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(s)].map((x) => x.segment) : [...s]);
 
+  // Picture overlays (kind 'image') use the same machinery: x, y is the
+  // picture's centre, w its width (share of the frame width), ar its height/width.
+  function imageOf(t) { const im = S.state.images.get(t.img); return im ? IM.get(im.path) : null; }
+  function imageLayout(t, W, H) {
+    const w = Math.max(2, Math.round((t.w > 0 ? t.w : 0.3) * W));
+    const h = Math.max(2, Math.round(w * (t.ar > 0 ? t.ar : 1)));
+    return { image: true, W, H, px: Math.min(w, h) / 4, trackPx: 0, lines: [], asc: 0, desc: 0, lineH: h, blockW: w, boxW: w, blockH: h, nGraph: 0, nWords: 0 };
+  }
+
   function layout(t, W, H) {
+    if (t.kind === 'image') return imageLayout(t, W, H);
     const key = JSON.stringify([t.text, t.fontPath, t.weight, t.italic, t.size, t.tracking, t.leading, t.w, W, H, (fontEntry(t.fontPath) || {}).status]);
     let L = layoutCache.get(key);
     if (L) return L;
@@ -183,6 +193,11 @@ const TT = (() => {
   // Positions in frame pixels: wrap box, each line's x and baseline, text box
   function geometry(t, L) {
     const { W, H } = L;
+    if (L.image) {
+      // whole pixels: a picture shown at its own size stays pixel-sharp
+      const x0 = Math.round(t.x * W - L.boxW / 2), y0 = Math.round(t.y * H - L.blockH / 2);
+      return { x0, y0, w: L.boxW, h: L.blockH, lines: [], text: { x0, y0, x1: x0 + L.boxW, y1: y0 + L.blockH }, cx: x0 + L.boxW / 2, cy: y0 + L.blockH / 2 };
+    }
     const ax = t.x * W;
     const x0 = t.align === 'left' ? ax : t.align === 'right' ? ax - L.boxW : ax - L.boxW / 2;
     const y0 = t.y * H - L.blockH / 2;
@@ -208,15 +223,16 @@ const TT = (() => {
     const px = L.px;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     const grow = (a, b, c, d) => { x0 = Math.min(x0, a); y0 = Math.min(y0, b); x1 = Math.max(x1, c); y1 = Math.max(y1, d); };
-    const ow = t.outline ? t.outlineWidth * px : 0;
+    const ow = t.outline && !L.image ? t.outlineWidth * px : 0;
+    if (L.image) grow(G.x0, G.y0, G.x0 + G.w, G.y0 + G.h);
     for (const g of G.lines) {
       if (!g.l.text) continue;
       grow(g.x - g.l.inkL - ow, g.y - g.l.inkA - ow, g.x + Math.max(g.l.inkR, g.l.width) + ow, g.y + g.l.inkD + ow);
     }
-    if (t.box) { const pad = t.boxPad * px; grow(G.text.x0 - pad, G.text.y0 - pad, G.text.x1 + pad, G.text.y1 + pad); }
+    if (t.box && !L.image) { const pad = t.boxPad * px; grow(G.text.x0 - pad, G.text.y0 - pad, G.text.x1 + pad, G.text.y1 + pad); }
     if (x0 === Infinity) return null;
     // margin for antialiasing and glyphs that reach past their metrics
-    const mg = 2 + px * 0.04;
+    const mg = L.image ? 2 : 2 + px * 0.04;
     x0 -= mg; y0 -= mg; x1 += mg; y1 += mg;
     // motion
     const s = m.scale;
@@ -243,6 +259,7 @@ const TT = (() => {
     g.save();
     g.translate(m.dx * L.H, m.dy * L.H);
     if (m.scale !== 1) { g.translate(G.cx, G.cy); g.scale(m.scale, m.scale); g.translate(-G.cx, -G.cy); }
+    if (L.image) { IM.draw(g, imageOf(t), G.x0, G.y0, G.w, G.h); g.restore(); return; }
     if (t.box) {
       const pad = t.boxPad * px;
       const bx = G.text.x0 - pad, by = G.text.y0 - pad, bw = G.text.x1 - G.text.x0 + 2 * pad, bh = G.text.y1 - G.text.y0 + 2 * pad;
@@ -333,6 +350,9 @@ const TT = (() => {
   const screen = U.$('#screen');
   const cv = U.$('#title-layer');
   const cx = cv.getContext('2d');
+  const scv = U.$('#still-layer'); // full-screen pictures on V1, under the effects and titles
+  const sx = scv.getContext('2d');
+  let stillKey = '';
   let view = { k: 1, ox: 0, oy: 0, dpr: 1, w: 0, h: 0 };
   let dirty = false;
   let drag = null;
@@ -340,14 +360,23 @@ const TT = (() => {
 
   function frameSize() { return { W: S.state.width || 1920, H: S.state.height || 1080 }; }
 
+  // the project frame inside the screen; recomputed when the screen or the
+  // project size changes (a project can load after the last resize)
+  function fitView() {
+    const { W, H } = frameSize();
+    const k = Math.min(view.w / W, view.h / H) || 1;
+    Object.assign(view, { k, ox: (view.w - W * k) / 2, oy: (view.h - H * k) / 2, W, H });
+  }
+  function syncView() { const { W, H } = frameSize(); if (W !== view.W || H !== view.H) fitView(); }
   function resize() {
     const dpr = window.devicePixelRatio || 1;
     const r = screen.getBoundingClientRect();
     cv.width = Math.max(1, Math.round(r.width * dpr));
     cv.height = Math.max(1, Math.round(r.height * dpr));
-    const { W, H } = frameSize();
-    const k = Math.min(r.width / W, r.height / H);
-    view = { k, ox: (r.width - W * k) / 2, oy: (r.height - H * k) / 2, dpr, w: r.width, h: r.height };
+    scv.width = cv.width; scv.height = cv.height;
+    stillKey = '';
+    Object.assign(view, { dpr, w: r.width, h: r.height });
+    fitView();
     redraw();
   }
   new ResizeObserver(resize).observe(screen);
@@ -362,10 +391,33 @@ const TT = (() => {
 
   function tfDevice() { return [view.k * view.dpr, view.ox * view.dpr, view.oy * view.dpr]; }
 
+  // the picture of a still on V1 under the playhead, fitted with black bars
+  function drawStill(f) {
+    const L = S.itemAt(f);
+    const im = L && L.c.type === 'still' ? S.state.images.get(L.c.img) : null;
+    const e = im ? IM.get(im.path) : null;
+    if (im && !e) IM.ensure(im.path);
+    const ok = e && e.status === 'ready';
+    const key = ok ? `${im.path}|${scv.width}x${scv.height}|${view.k}|${view.W}x${view.H}` : '';
+    if (key === stillKey) return;
+    stillKey = key;
+    sx.setTransform(1, 0, 0, 1, 0, 0);
+    sx.clearRect(0, 0, scv.width, scv.height);
+    if (!ok) return;
+    const { W, H } = frameSize();
+    const k = view.k * view.dpr, ox = view.ox * view.dpr, oy = view.oy * view.dpr;
+    const r = IM.contain(e.w, e.h, W, H);
+    sx.fillStyle = '#000';
+    sx.fillRect(ox, oy, W * k, H * k);
+    IM.draw(sx, e, ox + r.x * k, oy + r.y * k, r.w * k, r.h * k);
+  }
+
   function draw() {
     dirty = false;
+    syncView();
     cx.setTransform(1, 0, 0, 1, 0, 0);
     cx.clearRect(0, 0, cv.width, cv.height);
+    drawStill(S.state.playhead);
     if (!S.total && !S.state.tclips.length) return;
     const { W, H } = frameSize();
     const fps = S.fpsV();
@@ -373,6 +425,7 @@ const TT = (() => {
     const tf = tfDevice();
     for (const t of activeTitles(f)) {
       if (t.fontPath && !fontEntry(t.fontPath)) ensureFont(t.fontPath);
+      if (t.kind === 'image') { const im = S.state.images.get(t.img); if (im && !IM.get(im.path)) IM.ensure(im.path); }
       const L = layout(t, W, H);
       const { m, alpha } = frameState(t, L, fps, f - t.start);
       drawTitle(cx, t, L, m, alpha, tf, cv.width, cv.height);
@@ -389,7 +442,7 @@ const TT = (() => {
       cx.setLineDash(sel ? [] : [4, 3]);
       cx.strokeRect(Math.round(r.x) + 0.5, Math.round(r.y) + 0.5, Math.round(r.w), Math.round(r.h));
       cx.setLineDash([]);
-      if (sel) for (const hd of handles(r)) { cx.fillStyle = '#e8a33d'; cx.fillRect(hd.x - 4, hd.y - 4, 8, 8); cx.strokeStyle = '#1b1305'; cx.strokeRect(hd.x - 3.5, hd.y - 3.5, 7, 7); }
+      if (sel) for (const hd of handles(r, t)) { cx.fillStyle = '#e8a33d'; cx.fillRect(hd.x - 4, hd.y - 4, 8, 8); cx.strokeStyle = '#1b1305'; cx.strokeRect(hd.x - 3.5, hd.y - 3.5, 7, 7); }
     }
     if (drag && drag.snapX != null) { cx.strokeStyle = '#ffd84a'; cx.setLineDash([4, 4]); const x = view.ox + drag.snapX * view.k; cx.beginPath(); cx.moveTo(x, view.oy); cx.lineTo(x, view.oy + H * view.k); cx.stroke(); cx.setLineDash([]); }
     if (drag && drag.snapY != null) { cx.strokeStyle = '#ffd84a'; cx.setLineDash([4, 4]); const y = view.oy + drag.snapY * view.k; cx.beginPath(); cx.moveTo(view.ox, y); cx.lineTo(view.ox + W * view.k, y); cx.stroke(); cx.setLineDash([]); }
@@ -404,13 +457,13 @@ const TT = (() => {
     const pad = t.box ? t.boxPad * L.px : 0;
     return { x: view.ox + (x0 - pad) * view.k, y: view.oy + (G.y0 - pad) * view.k, w: Math.max(6, (x1 - x0 + 2 * pad) * view.k), h: Math.max(6, (G.h + 2 * pad) * view.k) };
   }
-  function handles(r) {
-    return [
-      { id: 'nw', x: r.x, y: r.y }, { id: 'ne', x: r.x + r.w, y: r.y }, { id: 'sw', x: r.x, y: r.y + r.h }, { id: 'se', x: r.x + r.w, y: r.y + r.h },
-      { id: 'w', x: r.x, y: r.y + r.h / 2 }, { id: 'e', x: r.x + r.w, y: r.y + r.h / 2 },
-    ];
+  // pictures only get corner handles (they always keep their shape)
+  function handles(r, t) {
+    const hs = [{ id: 'nw', x: r.x, y: r.y }, { id: 'ne', x: r.x + r.w, y: r.y }, { id: 'sw', x: r.x, y: r.y + r.h }, { id: 'se', x: r.x + r.w, y: r.y + r.h }];
+    if (!t || t.kind !== 'image') hs.push({ id: 'w', x: r.x, y: r.y + r.h / 2 }, { id: 'e', x: r.x + r.w, y: r.y + r.h / 2 });
+    return hs;
   }
-  function local(e) { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+  function local(e) { syncView(); const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
   function hitTitle(p) {
     const ts = activeTitles(S.state.playhead).reverse();
     for (const t of ts) {
@@ -422,7 +475,7 @@ const TT = (() => {
   function hitHandle(p) {
     for (const t of activeTitles(S.state.playhead)) {
       if (!S.state.selection.has(t.id)) continue;
-      for (const hd of handles(boxRect(t))) if (Math.abs(p.x - hd.x) <= 6 && Math.abs(p.y - hd.y) <= 6) return { t, hd };
+      for (const hd of handles(boxRect(t), t)) if (Math.abs(p.x - hd.x) <= 6 && Math.abs(p.y - hd.y) <= 6) return { t, hd };
     }
     return null;
   }
@@ -445,7 +498,27 @@ const TT = (() => {
     for (const o of drag.orig) {
       const t = S.tclip(o.id);
       if (!t) continue;
-      if (drag.kind === 'move') {
+      if (o.kind === 'image' && drag.kind !== 'move') {
+        // corner of a picture: scale it, keeping its shape. The opposite corner
+        // stays put (Alt: scale about the centre).
+        const sxn = drag.kind.includes('e') ? 1 : -1, syn = drag.kind.includes('s') ? 1 : -1;
+        const r0 = o.rect;
+        const pxF = (p.x - view.ox) / view.k, pyF = (p.y - view.oy) / view.k;
+        const cxF = r0.x0 + r0.w / 2, cyF = r0.y0 + r0.h / 2;
+        const ax = e.altKey ? cxF : sxn > 0 ? r0.x0 : r0.x0 + r0.w, ay = e.altKey ? cyF : syn > 0 ? r0.y0 : r0.y0 + r0.h;
+        const bw = e.altKey ? r0.w / 2 : r0.w, bh = e.altKey ? r0.h / 2 : r0.h;
+        // pointer projected on the diagonal through the anchor
+        let f = ((pxF - ax) * sxn * bw + (pyF - ay) * syn * bh) / (bw * bw + bh * bh);
+        f = U.clamp(f, 8 / Math.max(1, Math.min(r0.w, r0.h)), 40);
+        // snap to the picture's own pixel size (sharpest) and to the frame's width / height
+        const nat = o.natW ? o.natW / r0.w : null;
+        const cands = [nat, W / r0.w, (H / r0.h)].filter((v) => v > 0);
+        for (const c of cands) if (Math.abs(f - c) * r0.w < 6 / view.k) { f = c; break; }
+        const nw = r0.w * f, nh = r0.h * f;
+        t.w = nw / W;
+        const ncx = e.altKey ? cxF : ax + (sxn * nw) / 2, ncy = e.altKey ? cyF : ay + (syn * nh) / 2;
+        t.x = ncx / W; t.y = ncy / H;
+      } else if (drag.kind === 'move') {
         let nx = o.x + dxF / W, ny = o.y + dyF / H;
         if (!e.altKey && o.id === drag.lead) {
           // snap the text centre to the middle of the frame
@@ -474,7 +547,12 @@ const TT = (() => {
       }
     }
     S.liveUpdate();
-    if (drag.kind !== 'move') U.tip.show(e.clientX, e.clientY, `Size ${(S.tclip(drag.lead).size * 100).toFixed(1)}% of frame height`);
+    const lt = S.tclip(drag.lead);
+    if (drag.kind !== 'move' && lt && lt.kind === 'image') {
+      const L = layout(lt, W, H);
+      const im = imageOf(lt);
+      U.tip.show(e.clientX, e.clientY, `${L.boxW} × ${L.blockH} px${im && im.w ? ` · ${Math.round((100 * L.boxW) / im.w)}% of the picture's own size` : ''}`);
+    } else if (drag.kind !== 'move' && lt) U.tip.show(e.clientX, e.clientY, `Size ${(lt.size * 100).toFixed(1)}% of frame height`);
     redraw();
   });
   cv.addEventListener('pointerdown', (e) => {
@@ -490,11 +568,16 @@ const TT = (() => {
     const ids = hh ? [t.id] : [...sel].filter((id) => S.tclip(id) && !(S.track(S.tclip(id).track) || {}).locked);
     if (!ids.length) return;
     const { W, H } = frameSize();
-    const orig = ids.map((id) => { const x = S.tclip(id); const L = layout(x, W, H); return { id, x: x.x, y: x.y, w: x.w, size: x.size, align: x.align, textW: L.blockW }; });
+    const orig = ids.map((id) => {
+      const x = S.tclip(id); const L = layout(x, W, H);
+      const o = { id, x: x.x, y: x.y, w: x.w, size: x.size, align: x.align, textW: L.blockW, kind: x.kind };
+      if (x.kind === 'image') { const G = geometry(x, L); const im = imageOf(x); o.rect = { x0: G.x0, y0: G.y0, w: G.w, h: G.h }; o.natW = im && im.w; }
+      return o;
+    });
     const r = boxRect(t);
     drag = { kind: hh ? hh.hd.id : 'move', p0: p, orig, lead: t.id, c: { x: r.x + r.w / 2, y: r.y + r.h / 2 } };
     cv.setPointerCapture(e.pointerId);
-    S.liveBegin(hh ? 'Resize title' : 'Move title');
+    S.liveBegin(t.kind === 'image' ? (hh ? 'Resize picture' : 'Move picture') : hh ? 'Resize title' : 'Move title');
   });
   const endDrag = (commit) => {
     if (!drag) return;
@@ -533,8 +616,15 @@ const TT = (() => {
     let i = 0;
     for (const { t, z } of titles) {
       if (signal && signal.cancelled) throw Object.assign(new Error('Cancelled'), { cancelled: true });
-      const f = t.fontPath ? await ensureFont(t.fontPath) : null;
-      if (t.fontPath && (!f || f.status !== 'ready')) throw new Error(`The font ${t.fontName || U.basename(t.fontPath)} of title "${String(t.text).slice(0, 30)}" is missing (${t.fontPath}). Locate it in the Media panel.`);
+      const isImg = t.kind === 'image';
+      let pic = null;
+      if (isImg) {
+        const im = S.state.images.get(t.img);
+        pic = im ? await IM.ensure(im.path) : null;
+        if (!pic || pic.status !== 'ready') throw new Error(`The picture ${im ? im.name : ''} is missing or can't be read${im ? ` (${im.path})` : ''}. Locate it in the Media panel.`);
+      }
+      const f = t.fontPath && !isImg ? await ensureFont(t.fontPath) : null;
+      if (t.fontPath && !isImg && (!f || f.status !== 'ready')) throw new Error(`The font ${t.fontName || U.basename(t.fontPath)} of title "${String(t.text).slice(0, 30)}" is missing (${t.fontPath}). Locate it in the Media panel.`);
       const N = t.len;
       const tm = FX.titleTiming(t, N, fps.value);
       const L = layout(t, W, H);
@@ -559,10 +649,10 @@ const TT = (() => {
       if (x1 - x0 < 2 || y1 - y0 < 2) continue;
       const w = x1 - x0, h = y1 - y0;
       const { id, track, start, len, kind, ...look } = t;
-      const key = fnv(JSON.stringify({ look, N, W, H, fps: fps.value, sprite: wf.sprite, col, font: f ? [f.path, f.size, f.mtime] : null, v: 1 }));
+      const key = fnv(JSON.stringify({ look, N, W, H, fps: fps.value, sprite: wf.sprite, col, font: f ? [f.path, f.size, f.mtime] : null, pic: pic ? [pic.path, pic.size, pic.mtime] : null, v: 1 }));
       const dir = `${cacheDir}${sep}${key}`;
       const head = `${dir}${sep}head.raw`, tail = `${dir}${sep}tail.raw`, meta = `${dir}${sep}meta.json`;
-      const desc = { start, len: N, x: x0, y: y0, w, h, head, tail: nTail ? tail : null, nHead, nStatic, nTail, fadeIn: tm.fi, fadeOut: tm.fo, fmt: wf.sprite, z, name: String(t.text).split('\n')[0].slice(0, 40) };
+      const desc = { start, len: N, x: x0, y: y0, w, h, head, tail: nTail ? tail : null, nHead, nStatic, nTail, fadeIn: tm.fi, fadeOut: tm.fo, fmt: wf.sprite, z, name: isImg ? U.basename(pic.path) : String(t.text).split('\n')[0].slice(0, 40) };
       if (await window.api.invoke('fs:exists', meta)) { out.push(desc); continue; }
       const canvas = new OffscreenCanvas(w, h);
       const g = canvas.getContext('2d', { willReadFrequently: true });
@@ -602,6 +692,42 @@ const TT = (() => {
     return out;
   }
 
+  // Full-screen pictures on V1 (job items with stillImg): one W x H frame each,
+  // the picture fitted inside with black bars, as raw YUVA in the video's pixel
+  // format. Sets it.still = { file, fmt } for the exporter.
+  async function renderStills(items, { W, H, wf, col, onProgress, signal }) {
+    const list = items.filter((it) => it.stillImg);
+    if (!list.length) return;
+    const cacheDir = await window.api.invoke('fx:cacheDir');
+    const sep = cacheDir.includes('\\') ? '\\' : '/';
+    const done = new Map();
+    let i = 0;
+    for (const it of list) {
+      if (signal && signal.cancelled) throw Object.assign(new Error('Cancelled'), { cancelled: true });
+      onProgress && onProgress(i / list.length, `Rendering pictures ${++i}/${list.length}`);
+      const im = S.state.images.get(it.stillImg);
+      const e = im ? await IM.ensure(im.path) : null;
+      if (!e || e.status !== 'ready') throw new Error(`The picture ${im ? im.name : ''} is missing or can't be read${im ? ` (${im.path})` : ''}. Locate it in the Media panel.`);
+      const key = fnv(JSON.stringify({ still: [e.path, e.size, e.mtime], W, H, sprite: wf.sprite, col, v: 1 }));
+      const file = `${cacheDir}${sep}${key}${sep}still.raw`, meta = `${cacheDir}${sep}${key}${sep}meta.json`;
+      if (!done.has(file) && !(await window.api.invoke('fs:exists', meta))) {
+        const c = new OffscreenCanvas(W, H);
+        const g = c.getContext('2d', { willReadFrequently: true });
+        g.fillStyle = '#000';
+        g.fillRect(0, 0, W, H);
+        const r = IM.contain(e.w, e.h, W, H);
+        IM.draw(g, e, r.x, r.y, r.w, r.h);
+        const yuva = FX.rgbaToYuva(g.getImageData(0, 0, W, H).data, W, H, wf, col);
+        await U.call('fx:write', file, new Uint8Array(yuva.buffer, yuva.byteOffset, yuva.byteLength), false);
+        await U.call('fx:write', meta, new TextEncoder().encode(JSON.stringify({ path: e.path, W, H, fmt: wf.sprite })), false);
+      }
+      done.set(file, true);
+      it.still = { file, fmt: wf.sprite };
+      delete it.stillImg;
+    }
+    onProgress && onProgress(1, 'Rendering pictures');
+  }
+
   // Render one title frame as an RGBA canvas at frame resolution (tests / thumbnails)
   function renderFrameRGBA(t, j) {
     const { W, H } = frameSize();
@@ -615,7 +741,7 @@ const TT = (() => {
 
   return {
     systemFonts, ensureFont, fontEntry, forgetFont, families, loadUserFonts, defaultFont, onChange, fonts,
-    layout, geometry, bounds, drawTitle, frameState, redraw, resize, renderForExport, renderFrameRGBA,
+    layout, geometry, bounds, drawTitle, frameState, redraw, resize, renderForExport, renderStills, renderFrameRGBA,
     onDblClick: (f) => { listeners.dbl = f; },
     get view() { return view; },
   };

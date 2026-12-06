@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; media-src file: blob:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file: blob:; media-src file: blob:;">
   <title>FrameStitch</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -21,6 +21,7 @@
     <button class="tb" data-cmd="unlink" title="Unlink the audio of the selected video clip so it can be edited on its own (Ctrl+Alt+L)"><svg viewBox="0 0 24 24"><path d="M9 15l-2 2a3 3 0 0 1-4-4l3-3a3 3 0 0 1 4 0M15 9l2-2a3 3 0 0 1 4 4l-3 3a3 3 0 0 1-4 0M4 4l16 16"/></svg><span>Unlink</span></button>
     <button class="tb" data-cmd="rippleDelete" title="Ripple delete selection or In/Out range (Delete)"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg><span>Delete</span></button>
     <button class="tb toggle" id="btn-snap" data-cmd="toggleSnap" title="Snapping (N)"><svg viewBox="0 0 24 24"><path d="M6 3v8a6 6 0 0 0 12 0V3h-4v8a2 2 0 0 1-4 0V3zM6 7h4M14 7h4"/></svg><span>Snap</span></button>
+    <button class="tb toggle" id="btn-ripple" data-cmd="toggleRipple" title="Ripple (R). On: deleting, trimming, moving and inserting video pushes the clips and audio after it along. Off: nothing gets pushed; clips go wherever you put them and empty spots are black."><svg viewBox="0 0 24 24"><path d="M3 12h6M15 12h6M9 8l3 4-3 4M15 8l-3 4 3 4"/></svg><span>Ripple</span></button>
     <div class="sep"></div>
     <button class="tb" data-cmd="addTitle" title="Add a title at the playhead (T)"><svg viewBox="0 0 24 24"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg><span>Title</span></button>
     <button class="tb" data-cmd="addTransition" title="Add a transition at the nearest cut (Ctrl+T)"><svg viewBox="0 0 24 24"><path d="M3 5h8v14H3zM13 5h8v14h-8z"/><path d="M8 19 16 5"/></svg><span>Transition</span></button>
@@ -41,13 +42,14 @@
       <div id="screen">
         <video id="deckA" preload="auto" playsinline></video>
         <video id="deckB" preload="auto" playsinline></video>
+        <canvas id="still-layer"></canvas>
         <div id="fx-dim"></div>
         <canvas id="title-layer"></canvas>
         <div id="screen-msg"></div>
         <div id="drop-hint">
           <div class="drop-icon"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M4 19h16"/></svg></div>
           <div class="drop-title">Drop gameplay videos here</div>
-          <div class="drop-sub">Multiple files are added in name order, one after another.</div>
+          <div class="drop-sub">Multiple files are added in name order, one after another. Pictures (PNG, JPG, SVG…) become full-screen stills.</div>
           <button class="btn" data-cmd="import">Browse…</button>
         </div>
       </div>
@@ -118,6 +120,7 @@
 <script src="js/util.js"></script>
 <script src="js/fxcore.js"></script>
 <script src="js/state.js"></script>
+<script src="js/images.js"></script>
 <script src="js/player.js"></script>
 <script src="js/titles.js"></script>
 <script src="js/timeline.js"></script>

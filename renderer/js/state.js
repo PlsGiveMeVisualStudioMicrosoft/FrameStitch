@@ -5,6 +5,7 @@
 // V1 is magnetic: clips play one after another, each with its camera audio linked.
 //   Clip: { id, type:'clip', src, in, out, gain?, unlinked? }  (source frames, out exclusive)
 //   Gap:  { id, type:'gap', len }                              (timeline frames of black/silence)
+//   Still: { id, type:'still', img, len }                      (a picture shown full screen, silent)
 // Free audio tracks hold audio clips placed anywhere (music, voice, unlinked audio):
 //   Track: { id, locked, muted, role? }
 //   AClip: { id, track, kind:'audio'|'src'|'ext', ref, stream, start, len, in, rate, gain, lk? }
@@ -30,11 +31,13 @@ const S = (() => {
     selection: new Set(),
     markIn: null, markOut: null,   // inclusive timeline frames
     snap: true,
+    ripple: true,            // off: edits push nothing; holes stay as black gaps
     detections: [],          // { id, src, a, b, checked } (source frames)
     detectOpts: { pixTh: 0.10, picTh: 0.97, minDur: 1.0, pad: 0 },
     externals: new Map(),    // external audio recordings (phone mic…): id -> { id, path, name, info, peaks, previewUrl, status }
     mute: { cam: [], ext: false }, // muted audio lanes: camera tracks by index, external lane
     audios: new Map(),       // imported audio files: id -> { id, path, name, info, url, previewUrl, peaks, status }
+    images: new Map(),       // pictures: id -> { id, path, name, w, h, svg, status, error }
     atracks: [],             // free audio tracks
     aclips: [],              // free audio clips
     ttracks: [],             // text tracks
@@ -89,7 +92,7 @@ const S = (() => {
     const r = state.fps.value / srcFps(s).value;
     return Math.abs(r - 1) < 1e-3 ? 1 : r;
   }
-  function clipLen(c) { return c.type === 'gap' ? c.len : Math.max(1, Math.round((c.out - c.in) * ratio(c))); }
+  function clipLen(c) { return c.type !== 'clip' ? c.len : Math.max(1, Math.round((c.out - c.in) * ratio(c))); }
   // source frame shown at timeline offset `off` inside clip c
   function srcFrameAtOffset(c, off) { const r = ratio(c); return c.in + (r === 1 ? off : Math.floor(off / r)); }
   function offsetOfSrc(c, f) { const r = ratio(c); return r === 1 ? f - c.in : Math.round((f - c.in) * r); }
@@ -129,14 +132,16 @@ const S = (() => {
   const graveSrc = new Map();
   const graveExt = new Map();
   const graveAud = new Map();
+  const graveImg = new Map();
   function snapshot() {
     // remember every file object seen, so a later undo can bring back removed ones
     for (const [id, o] of state.sources) graveSrc.set(id, o);
     for (const [id, o] of state.externals) graveExt.set(id, o);
     for (const [id, o] of state.audios) graveAud.set(id, o);
+    for (const [id, o] of state.images) graveImg.set(id, o);
     return JSON.stringify({
       clips: state.clips, markIn: state.markIn, markOut: state.markOut, sel: [...state.selection],
-      src: [...state.sources.keys()], ext: [...state.externals.keys()], aud: [...state.audios.keys()],
+      src: [...state.sources.keys()], ext: [...state.externals.keys()], aud: [...state.audios.keys()], img: [...state.images.keys()],
       sync: [...state.sources.values()].map((x) => [x.id, x.sync || null, !!x.noSync]),
       atracks: state.atracks, aclips: state.aclips, ttracks: state.ttracks, tclips: state.tclips,
     });
@@ -160,6 +165,7 @@ const S = (() => {
     if (j.src) reconcile(state.sources, graveSrc, j.src);
     if (j.ext) reconcile(state.externals, graveExt, j.ext);
     if (j.aud) reconcile(state.audios, graveAud, j.aud);
+    if (j.img) reconcile(state.images, graveImg, j.img);
     if (j.atracks) state.atracks = j.atracks;
     if (j.aclips) state.aclips = j.aclips;
     if (j.ttracks) state.ttracks = j.ttracks;
@@ -171,6 +177,7 @@ const S = (() => {
   function sanitize() {
     state.clips = state.clips.filter((c) => {
       if (c.type === 'gap') return c.len > 0;
+      if (c.type === 'still') return c.len > 0 && state.images.has(c.img);
       const s = src(c.src);
       if (s && s.frames && s.estCount && c.out === s.estCount) c.out = s.frameCount; // made before analysis finished
       if (s && s.frameCount) { c.in = U.clamp(c.in, 0, s.frameCount - 1); c.out = U.clamp(c.out, c.in + 1, s.frameCount); }
@@ -182,7 +189,7 @@ const S = (() => {
       if (max != null) a.len = Math.min(a.len, max);
       return a.len > 0 || !!a.lk;
     });
-    state.tclips = state.tclips.filter((t) => state.ttracks.some((k) => k.id === t.track) && t.len > 0);
+    state.tclips = state.tclips.filter((t) => state.ttracks.some((k) => k.id === t.track) && t.len > 0 && (t.kind !== 'image' || state.images.has(t.img)));
   }
   function afterChange(opts = {}) {
     relayout();
@@ -257,7 +264,7 @@ const S = (() => {
     afterChange();
     return e.label;
   }
-  function clearHistory() { undoStack.length = 0; redoStack.length = 0; graveSrc.clear(); graveExt.clear(); graveAud.clear(); }
+  function clearHistory() { undoStack.length = 0; redoStack.length = 0; graveSrc.clear(); graveExt.clear(); graveAud.clear(); graveImg.clear(); }
 
   // ---- playhead / marks ---------------------------------------------------
   // End of the timeline: the video, or audio clips / titles that run on past it
@@ -291,9 +298,9 @@ const S = (() => {
     if (off <= 0) return false;
     const c = L.c;
     let left, right;
-    if (c.type === 'gap') {
-      left = { id: U.uid(), type: 'gap', len: off };
-      right = { id: U.uid(), type: 'gap', len: L.len - off };
+    if (c.type !== 'clip') {
+      left = { ...c, id: U.uid(), len: off };
+      right = { ...c, id: U.uid(), len: L.len - off };
     } else {
       const sp = splitPoint(c, off);
       if (sp <= c.in || sp >= c.out) return false;
@@ -315,12 +322,26 @@ const S = (() => {
   }
 
   // insert copies of clips before the playhead position (pasting)
+  function makeClip(d) {
+    if (d.type === 'still') return { id: U.uid(), type: 'still', img: d.img, len: d.len };
+    return { id: U.uid(), type: 'clip', src: d.src, in: d.in, out: d.out, gain: d.gain != null ? d.gain : 1,
+      ...(d.unlinked ? { unlinked: true } : {}), ...(d.rev ? { rev: { ...d.rev } } : {}) };
+  }
+  const descOk = (d) => (d.type === 'still' ? state.images.has(d.img) : !!src(d.src));
+  // paste video clips at frame f: inserted (pushing the rest) with Ripple on,
+  // placed over whatever is there with Ripple off
+  function pasteClipsAt(f, descs) {
+    if (state.ripple) return insertClipsAt(f, descs);
+    const made = descs.filter(descOk).map(makeClip);
+    if (made.length) overwriteAt(Math.max(0, Math.round(f)), made);
+    return made;
+  }
   function insertClipsAt(frame, descs) {
     splitAt(frame);
     let idx = layout.findIndex((L) => L.start >= frame);
     if (idx < 0) idx = state.clips.length;
     const at = idx < layout.length ? layout[idx].start : total;
-    const made = descs.filter((d) => src(d.src)).map((d) => ({ id: U.uid(), type: 'clip', src: d.src, in: d.in, out: d.out, gain: d.gain != null ? d.gain : 1 }));
+    const made = descs.filter(descOk).map(makeClip);
     state.clips.splice(idx, 0, ...made);
     relayout();
     const len = made.reduce((x, c) => x + clipLen(c), 0);
@@ -344,12 +365,91 @@ const S = (() => {
   function rippleDeleteIds(ids) {
     const first = layout.find((L) => ids.has(L.c.id));
     if (!first) return false;
+    if (!state.ripple) { const r = liftIds(ids); state.playhead = first.start; return r; }
     const removed = layout.filter((L) => ids.has(L.c.id)).map((L) => [L.start, L.end]).reverse();
     for (const [a, b] of removed) deleteTimeFree(a, b);
     state.clips = state.clips.filter((c) => !ids.has(c.id));
     mergeGaps();
     state.playhead = first.start;
     return true;
+  }
+
+  // ---- ripple off: clips stay where they are, holes are black gaps ---------------------
+  function gapItem(len) { return { id: U.uid(), type: 'gap', len }; }
+  // put V1 items at frame f, overwriting whatever is there
+  function overwriteAt(f, block) {
+    const len = block.reduce((x, c) => x + clipLen(c), 0);
+    if (f >= total) {
+      if (f > total) state.clips.push(gapItem(f - total));
+      state.clips.push(...block);
+    } else {
+      splitAt(f);
+      splitAt(f + len);
+      const before = layout.filter((L) => L.end <= f).map((L) => L.c);
+      const after = layout.filter((L) => L.start >= f + len).map((L) => L.c);
+      state.clips = [...before, ...block, ...after];
+    }
+    mergeGaps();
+  }
+  // move clips so `anchorId` starts at frame f (the others follow it, in order)
+  function placeIds(ids, f, anchorId) {
+    const block = state.clips.filter((c) => ids.has(c.id) && c.type !== 'gap');
+    if (!block.length) return false;
+    let off = 0;
+    for (const c of block) { if (c.id === anchorId) break; off += clipLen(c); }
+    if (!block.some((c) => c.id === anchorId)) off = 0;
+    const keep = state.aclips.filter((a) => a.lk && block.some((c) => c.id === a.lk.id)); // linked audio moves along
+    state.clips = state.clips.map((c) => (block.includes(c) ? gapItem(clipLen(c)) : c));
+    relayout();
+    overwriteAt(Math.max(0, Math.round(f - off)), block);
+    for (const a of keep) if (!state.aclips.includes(a)) state.aclips.push(a);
+    relayout();
+    return true;
+  }
+  function placeSourceAt(srcId, f) {
+    const s = src(srcId);
+    if (!s) return false;
+    const c = { id: U.uid(), type: 'clip', src: srcId, in: 0, out: s.frameCount };
+    overwriteAt(Math.max(0, Math.round(f)), [c]);
+    return c;
+  }
+  // a picture as a full-screen still on V1: at layout index idx (Ripple on,
+  // pushing the rest) or over whatever is at frame f (Ripple off)
+  function stillItem(imgId, len) { return { id: U.uid(), type: 'still', img: imgId, len: Math.max(1, Math.round(len)) }; }
+  function insertStillAt(imgId, idx, len) {
+    if (!state.images.has(imgId)) return false;
+    const at = idx < layout.length ? layout[idx].start : total;
+    const c = stillItem(imgId, len);
+    state.clips.splice(Math.min(idx, state.clips.length), 0, c);
+    relayout();
+    if (at < total - c.len) insertTimeFree(at, c.len);
+    return c;
+  }
+  function placeStillAt(imgId, f, len) {
+    if (!state.images.has(imgId)) return false;
+    const c = stillItem(imgId, len);
+    overwriteAt(Math.max(0, Math.round(f)), [c]);
+    return c;
+  }
+  // while trimming clip `id` with ripple off: the neighbouring gap (id `gid`, length
+  // `base` when the trim started) absorbs the change so nothing else moves, and the
+  // clip can't grow past it. `open`: nothing after the clip (end of the timeline).
+  function freeTrim(id, side, origLen, gid, base, open) {
+    state.clips = state.clips.filter((x) => x.id !== gid);
+    const c = state.clips.find((x) => x.id === id);
+    if (!c) { relayout(); return; }
+    let d = clipLen(c) - origLen;
+    if (!open && d > base && c.type === 'still') { c.len -= d - base; d = base; }
+    if (!open && d > base) {
+      const over = d - base, r = ratio(c);
+      if (side === 'R') c.out = Math.max(c.in + 1, c.out - Math.ceil(over / r));
+      else c.in = Math.min(c.out - 1, c.in + Math.ceil(over / r));
+      d = clipLen(c) - origLen;
+    }
+    const g = base - d;
+    const ci = state.clips.indexOf(c);
+    if (!open && g > 0) state.clips.splice(side === 'R' ? ci + 1 : ci, 0, { id: gid, type: 'gap', len: g });
+    relayout();
   }
 
   function liftIds(ids) {
@@ -364,6 +464,7 @@ const S = (() => {
   }
 
   function deleteRange(a, b, leaveGap = false) {
+    if (!state.ripple) leaveGap = true;
     a = U.clamp(a, 0, total); b = U.clamp(b, 0, total);
     if (b <= a) return false;
     splitAt(b);
@@ -422,8 +523,15 @@ const S = (() => {
     const L = layout[i];
     const off = frame - L.start;
     if (off <= 0) return false;
-    if (L.c.type === 'gap') L.c.len -= off;
+    if (L.c.type !== 'clip') L.c.len -= off;
     else L.c.in = splitPoint(L.c, off);
+    if (!state.ripple) {
+      const g = L.len - clipLen(L.c);
+      if (g > 0) state.clips.splice(state.clips.indexOf(L.c), 0, gapItem(g));
+      mergeGaps();
+      state.playhead = frame;
+      return true;
+    }
     deleteTimeFree(L.start, frame);
     state.playhead = L.start;
     relayout();
@@ -437,8 +545,14 @@ const S = (() => {
     const off = frame - L.start;
     if (off <= 0) return false;
     const end = L.end;
-    if (L.c.type === 'gap') L.c.len = off;
+    if (L.c.type !== 'clip') L.c.len = off;
     else L.c.out = splitPoint(L.c, off);
+    if (!state.ripple) {
+      const g = L.len - clipLen(L.c);
+      if (g > 0) state.clips.splice(state.clips.indexOf(L.c) + 1, 0, gapItem(g));
+      mergeGaps();
+      return true;
+    }
     deleteTimeFree(frame, end);
     relayout();
     return true;
@@ -491,6 +605,8 @@ const S = (() => {
   function aclip(id) { return state.aclips.find((a) => a.id === id) || null; }
   function isAudioClip(id) { return state.aclips.some((a) => a.id === id); }
   function acEnd(a) { return a.start + a.len; }
+  // audio clip fade lengths [in, out] in frames, limited to the clip
+  function acFades(a) { const fi = U.clamp(a.fadeIn || 0, 0, a.len); return [fi, U.clamp(a.fadeOut || 0, 0, a.len - fi)]; }
   // the file behind an audio clip
   function mediaOf(a) {
     if (a.kind === 'audio') {
@@ -539,11 +655,13 @@ const S = (() => {
     }
   }
   // part of clip a from `frame` on, as a new clip (a keeps the part before)
+  const isTitle = (a) => a.kind === 'text' || a.kind === 'image';
   function cutClip(a, frame) {
-    const right = a.kind === 'text'
+    const right = isTitle(a)
       ? { ...a, id: U.uid('T'), start: frame, len: acEnd(a) - frame }
       : { ...a, id: U.uid('a'), start: frame, len: acEnd(a) - frame, in: acSrcTime(a, frame) };
     a.len = frame - a.start;
+    if (!isTitle(a)) { a.fadeOut = 0; right.fadeIn = 0; } // audio: a hard cut, no fade there
     return right;
   }
   // user split of a title: the cut is a hard cut, no fade/animation there
@@ -566,7 +684,9 @@ const S = (() => {
     }
     state[key] = out;
   }
-  function unlocked(c) { const t = track(c.track); return t && !t.locked && !c.lk; }
+  // clips that follow video edits (ripple, split-all): every unlocked one while
+  // ripple is on; none while it's off (everything stays where it was put)
+  function unlocked(c) { const t = track(c.track); return !!state.ripple && !!t && !t.locked && !c.lk; }
   // ripple: remove timeline time [x, y) from unlocked tracks
   function deleteTimeFree(x, y) {
     if (!(y > x)) return;
@@ -611,7 +731,7 @@ const S = (() => {
   }
   function sameTitle(a, b) {
     const strip = ({ id, start, len, ...rest }) => JSON.stringify(rest);
-    return a.kind === 'text' && b.kind === 'text' && strip(a) === strip(b);
+    return isTitle(a) && a.kind === b.kind && strip(a) === strip(b);
   }
   // ripple after V1 items were reordered: content under each item moves with it
   function remapFree(oldL, oldTotal) {
@@ -639,7 +759,7 @@ const S = (() => {
       mapped.sort((p, q) => p.start - q.start);
       for (const m of mapped) {
         const last = out[out.length - 1];
-        if (last && last.track === m.track && acEnd(last) === m.start && (m.kind === 'text' ? sameTitle(last, m)
+        if (last && last.track === m.track && acEnd(last) === m.start && (isTitle(m) ? sameTitle(last, m)
           : last.ref === m.ref && last.kind === m.kind && Math.abs(acSrcTime(last, m.start) - m.in) < 1e-6)) last.len += m.len;
         else out.push(m);
       }
@@ -821,7 +941,7 @@ const S = (() => {
     return t || addTextTrack();
   }
   function addTitle(props) {
-    const t = { ...FX.defaultTitle(), ...props, id: U.uid('T'), kind: 'text' };
+    const t = { ...FX.defaultTitle(), ...props, id: U.uid('T'), kind: props.kind === 'image' ? 'image' : 'text' };
     if (!t.track) t.track = textTrackFor(t.start, t.start + t.len).id;
     clearRange(t.track, t.start, acEnd(t));
     state.tclips.push(t);
@@ -869,7 +989,7 @@ const S = (() => {
         trList.push({ id: `tr:${c.id}:in`, clip: c.id, edge: 'in', type: c.tin.type, want: c.tin.len, x: sp.x, y: sp.y, short: sp.short,
           at: L.start, start: L.start - sp.x, end: L.start + sp.y, iA: twoSided ? i - 1 : -1, iB: i, twoSided });
       }
-      if (c.tout && (!next || next.c.type === 'gap')) {
+      if (c.tout && (!next || next.c.type !== 'clip')) {
         const sp = FX.trSpan(c.tout.type, c.tout.len, { len: L.len - (head.get(c.id) || 0), post: 0 }, null);
         trList.push({ id: `tr:${c.id}:out`, clip: c.id, edge: 'out', type: c.tout.type, want: c.tout.len, x: sp.x, y: 0, short: sp.short,
           at: L.end, start: L.end - sp.x, end: L.end, iA: i, iB: -1, twoSided: false });
@@ -928,10 +1048,11 @@ const S = (() => {
       sources: [...state.sources.values()].map((s) => ({ id: s.id, path: s.path, color: s.color, sync: s.sync || null })),
       externals: [...state.externals.values()].map((x) => ({ id: x.id, path: x.path })),
       audios: [...state.audios.values()].map((x) => ({ id: x.id, path: x.path })),
+      images: [...state.images.values()].map((x) => ({ id: x.id, path: x.path })),
       atracks: state.atracks, aclips: state.aclips, ttracks: state.ttracks, tclips: state.tclips,
       mute: state.mute,
       clips: state.clips, markIn: state.markIn, markOut: state.markOut, playhead: state.playhead,
-      snap: state.snap, detections: state.detections, detectOpts: state.detectOpts, exportSettings: state.exportSettings,
+      snap: state.snap, ripple: state.ripple, detections: state.detections, detectOpts: state.detectOpts, exportSettings: state.exportSettings,
       ...extra,
     };
   }
@@ -945,6 +1066,7 @@ const S = (() => {
     state.detections = [];
     state.externals.clear();
     state.audios.clear();
+    state.images.clear();
     state.atracks = [];
     state.aclips = [];
     state.ttracks = [];
@@ -967,8 +1089,8 @@ const S = (() => {
     get layout() { return layout; }, get total() { return total; }, get end() { return endFrame(); }, maxFrame,
     edit, pushUndo, takeSnapshot: snapshot, liveBegin, liveUpdate, liveEnd, undo, redo, clearHistory, canUndo: () => undoStack.length > 0, canRedo: () => redoStack.length > 0,
     afterChange, sanitize, setDirty, setPlayhead, setMarks, markRange,
-    splitAt, rippleDeleteIds, liftIds, deleteRange, moveIds, trimStartTo, trimEndTo, mergeGaps, insertSourceAt,
-    fpsV, track, aclip, isAudioClip, acEnd, mediaOf, acSrcTime, acMaxLen, addTrack, cleanupTracks, clearRange,
+    splitAt, rippleDeleteIds, liftIds, deleteRange, moveIds, placeIds, placeSourceAt, insertStillAt, placeStillAt, freeTrim, pasteClipsAt, trimStartTo, trimEndTo, mergeGaps, insertSourceAt,
+    fpsV, track, aclip, isAudioClip, acEnd, acFades, mediaOf, acSrcTime, acMaxLen, addTrack, cleanupTracks, clearRange,
     deleteTimeFree, insertTimeFree, splitFreeAt, addAudioClip, deleteAudioClips, settleAudioClips, setGain, unlinkIds, freeEnd,
     linkClips, linkGroup, hasLinked, insertClipsAt, trackHasSpace, cutClip, videoTimeAt,
     detectionRanges, toProject, reset, camMuted, hasExternalLane, syncCoverage,

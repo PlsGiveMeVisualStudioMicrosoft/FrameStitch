@@ -1,5 +1,5 @@
 'use strict';
-/* global U, S, P, T, TT, INS, FX */
+/* global U, S, P, T, TT, INS, FX, IM, APP */
 
 const UI = (() => {
   const { h } = U;
@@ -41,7 +41,7 @@ const UI = (() => {
     if (Math.abs(v.fps.value - S.state.fps.value) > 0.01) d.push(`${v.fps.value.toFixed(2)} fps`);
     const first = [...S.state.sources.values()].find((x) => x.info && x.info.video);
     if (first && first !== s && first.info.video.codec !== v.codec) d.push(`codec ${v.codec}`);
-    return d.length ? `Different ${d.join(', ')} than the project. Smart cut needs matching files; use Re-encode export.` : '';
+    return d.length ? `Different ${d.join(', ')} than the project. Smart cut re-encodes just this file's clips (scaled and cropped to fill the frame).` : '';
   }
 
   function usedSources() {
@@ -66,13 +66,14 @@ const UI = (() => {
     list.textContent = '';
     const srcs = [...S.state.sources.values()];
     const auds = [...S.state.audios.values()];
-    if (!srcs.length && !auds.length) {
-      list.appendChild(h('div', { class: 'empty' }, 'No media yet. Drag videos or audio onto the window, or click + Add. ', h('br'), h('br'),
-        'Videos go onto the timeline; audio files (music, voice) appear here, ready to drag onto an audio track.'));
+    const imgs = [...S.state.images.values()];
+    if (!srcs.length && !auds.length && !imgs.length) {
+      list.appendChild(h('div', { class: 'empty' }, 'No media yet. Drag videos, audio or pictures onto the window, or click + Add. ', h('br'), h('br'),
+        'Videos go onto the timeline; audio files (music, voice) and pictures appear here, ready to drag onto the timeline.'));
       return;
     }
     const used = usedSources();
-    if (auds.length && srcs.length) list.appendChild(h('div', { class: 'bin-sec' }, 'Video'));
+    if ((auds.length || imgs.length) && srcs.length) list.appendChild(h('div', { class: 'bin-sec' }, 'Video'));
     for (const s of srcs) {
       const v = s.info && s.info.video;
       const meta = v ? `${v.width}×${v.height} · ${Number(v.fps.value.toFixed(3))} fps · ${v.codec}${/10/.test(v.pixFmt) ? ' 10-bit' : ''} · ${U.dur(s.info.duration)}${s.info.audio.length ? ` · ${s.info.audio.length} audio` : ' · no audio'} · ${U.bytes(s.info.size)}` : '';
@@ -100,6 +101,7 @@ const UI = (() => {
         x ? h('div', { class: 'meta synced' }, `Mic matched: ${x.name}`) : null,
         actions));
     }
+    renderImages(list, imgs);
     renderFonts(list);
     if (auds.length) {
       list.appendChild(h('div', { class: 'bin-sec' }, 'Audio'));
@@ -117,6 +119,30 @@ const UI = (() => {
             h('button', { class: 'mini', onclick: () => window.api.invoke('shell:showItem', a.path) }, 'Show file'),
             !usedA.has(a.id) ? h('button', { class: 'mini', onclick: () => APP.removeAudio(a.id) }, 'Remove') : null)));
       }
+    }
+  }
+
+  // pictures: drag onto V1 for a full-screen still, above V1 for an overlay
+  function renderImages(list, imgs) {
+    if (!imgs.length) return;
+    list.appendChild(h('div', { class: 'bin-sec' }, 'Pictures'));
+    const usedI = new Set([...S.state.clips.filter((c) => c.type === 'still').map((c) => c.img), ...S.state.tclips.filter((t) => t.kind === 'image').map((t) => t.img)]);
+    for (const im of imgs) {
+      const e = IM.get(im.path);
+      if (!e) IM.ensure(im.path);
+      const bad = im.status === 'missing' || im.status === 'error';
+      const meta = im.w ? `${Math.round(im.w)}×${Math.round(im.h)}${im.svg ? ' · SVG (vector, sharp at any size)' : ''}${im.size ? ` · ${U.bytes(im.size)}` : ''}` : '';
+      list.appendChild(h('div', { class: 'src', title: `${im.path}\nDrag onto the video track for a full-screen picture, or above it for an overlay`, draggable: im.status === 'ready' ? 'true' : null, ondragstart: dragData('image', im.id) },
+        h('div', { class: 'name' }, h('span', { class: 'swatch', style: { background: '#4f6b45' } }), im.name),
+        e && e.thumbUrl ? h('img', { class: 'thumb', src: e.thumbUrl, draggable: 'false', alt: '' }) : null,
+        meta ? h('div', { class: 'meta' }, meta) : null,
+        bad ? h('div', { class: 'err' }, im.status === 'missing' ? 'File not found' : (im.error || 'Error')) : (usedI.has(im.id) ? null : h('div', { class: 'meta' }, 'Drag onto the video track (full screen) or above it (overlay)')),
+        h('div', { class: 'actions' + (bad ? ' show' : '') },
+          im.status === 'missing' ? h('button', { class: 'mini accent', onclick: () => APP.relinkImage(im) }, 'Locate…') : null,
+          im.status === 'ready' ? h('button', { class: 'mini', onclick: () => APP.appendStill(im.id) }, 'Add to timeline') : null,
+          im.status === 'ready' ? h('button', { class: 'mini', onclick: () => APP.addOverlay(im.id) }, 'Overlay at playhead') : null,
+          h('button', { class: 'mini', onclick: () => window.api.invoke('shell:showItem', im.path) }, 'Show file'),
+          !usedI.has(im.id) ? h('button', { class: 'mini', onclick: () => APP.removeImage(im.id) }, 'Remove') : null)));
     }
   }
 
@@ -390,7 +416,8 @@ const UI = (() => {
       if (st.audioCodec === 'flac' && ext !== '.mkv') warns.push('FLAC audio needs an .mkv file; AAC will be used instead.');
       if (st.audioCodec === 'pcm' && ext !== '.mkv' && ext !== '.mov') warns.push('PCM audio needs .mkv or .mov; AAC will be used instead.');
       const mism = [...usedSources()].map((id) => S.src(id)).filter((s) => s && srcMismatch(s));
-      if (mism.length && st.mode !== 'reencode') warns.push(`${mism.length} file(s) have different settings than the first clip. Use "Re-encode everything".`);
+      if (mism.length && st.mode === 'keyframe') warns.push(`${mism.length} file(s) have different settings than the project. Lossless copy can't change that; use Smart cut.`);
+      if (mism.length && st.mode === 'smart') warns.push(`${mism.length} file(s) differ from the project (${mism.map((s) => s.name).join(', ')}): their clips are re-encoded, scaled and cropped to fill the frame. Everything else is copied.`);
       const badCodec = [...usedSources()].map((id) => S.src(id)).filter((s) => s && s.info && !['h264', 'hevc', 'av1'].includes(s.info.video.codec));
       if (badCodec.length && st.mode !== 'reencode') warns.push(`${badCodec[0].info.video.codec.toUpperCase()} video can only be exported with "Re-encode everything" (smart cut and lossless copy support H.264, HEVC and AV1).`);
       const isAv1 = [...usedSources()].some((id) => S.src(id) && S.src(id).info && S.src(id).info.video.codec === 'av1');
@@ -407,8 +434,12 @@ const UI = (() => {
       if (hasFx && st.mode === 'keyframe') warns.push('Lossless copy can\'t include titles and transitions (they need re-encoding). Use Smart cut: it re-encodes only the seconds around them.');
       const badFonts = [...new Set(S.state.tclips.map((t) => t.fontPath).filter((p) => { const f = p && TT.fontEntry(p); return f && (f.status === 'missing' || f.status === 'error'); }))];
       if (badFonts.length && st.mode !== 'keyframe') warns.push(`Font file${badFonts.length > 1 ? 's' : ''} not found: ${badFonts.map((p) => U.basename(p)).join(', ')}. Locate ${badFonts.length > 1 ? 'them' : 'it'} in the Media panel.`);
+      const usedImg = new Set([...S.state.clips.filter((c) => c.type === 'still').map((c) => c.img),
+        ...(st.mode !== 'keyframe' ? S.state.tclips.filter((t) => t.kind === 'image').map((t) => t.img) : [])]);
+      const badImgs = [...usedImg].map((id) => S.state.images.get(id)).filter((im) => im && (im.status === 'missing' || im.status === 'error'));
+      if (badImgs.length) warns.push(`Picture${badImgs.length > 1 ? 's' : ''} not found: ${badImgs.map((im) => im.name).join(', ')}. Locate ${badImgs.length > 1 ? 'them' : 'it'} in the Media panel.`);
       warnNote.textContent = warns.join('\n');
-      startBtn.disabled = !!notReady.length || ((mism.length || badCodec.length) && st.mode !== 'reencode')
+      startBtn.disabled = badImgs.length > 0 || !!notReady.length || (mism.length && st.mode === 'keyframe') || (badCodec.length && st.mode !== 'reencode')
         || (isAv1 && st.mode === 'smart' && av1EncMissing) || (badFonts.length > 0 && st.mode !== 'keyframe');
       if (notReady.length && !missing.length) { planNote.textContent = 'Waiting for files to finish analyzing…'; return; }
       if (notReady.length) { planNote.textContent = ''; return; }
@@ -459,18 +490,20 @@ const UI = (() => {
     m.dismissable = false;
     const t0 = Date.now();
     const job = APP.buildJob(st);
-    // title images, drawn here from the same fonts and layout as the preview
-    if (st.mode !== 'keyframe' && job.titleList.length) {
+    // pictures and title images, drawn here from the same files, fonts and
+    // layout as the preview
+    const doTitles = st.mode !== 'keyframe' && job.titleList.length > 0;
+    if (doTitles || job.items.some((it) => it.stillImg)) {
       APP.setExporting(true);
       const sig = { cancelled: false };
       cancel.onclick = () => { sig.cancelled = true; cancel.disabled = true; };
       try {
         const ref = S.src(S.layout.find((L) => L.c.type === 'clip').c.src).info.video;
         const W = S.state.width, H = S.state.height;
-        job.titles = await TT.renderForExport(job.titleList, {
-          W, H, fps: S.state.fps, wf: FX.workFormat(st.mode, st.encoder, ref.pixFmt), col: FX.colorOf(ref, H), signal: sig,
-          onProgress: (f, label) => { stage.textContent = label; bar.style.width = `${(f * 3).toFixed(1)}%`; },
-        });
+        const opts = { W, H, fps: S.state.fps, wf: FX.workFormat(st.mode, st.encoder, ref.pixFmt), col: FX.colorOf(ref, H), signal: sig,
+          onProgress: (f, label) => { stage.textContent = label; bar.style.width = `${(f * 3).toFixed(1)}%`; } };
+        await TT.renderStills(job.items, opts);
+        job.titles = doTitles ? await TT.renderForExport(job.titleList, opts) : [];
       } catch (e) {
         APP.setExporting(false);
         m.el.querySelector('h2').textContent = e.cancelled ? 'Export cancelled' : 'Export failed';
@@ -526,7 +559,7 @@ const UI = (() => {
       k(['Home', 'End'], 'Start / end of timeline'), k(['Shift ↑', 'Shift ↓'], 'Previous / next loading screen'),
       h('h3', {}, 'Titles & transitions'),
       k(['T'], 'Add a title at the playhead'), k(['Ctrl', 'T'], 'Add a transition at the nearest cut'),
-      k(['Ctrl', 'C'], 'Copy selected titles'), k(['Ctrl', 'X'], 'Cut selected titles'), k(['Ctrl', 'V'], 'Paste titles at the playhead'),
+      k(['Ctrl', 'C'], 'Copy selected clips and titles'), k(['Ctrl', 'X'], 'Cut selected clips and titles'), k(['Ctrl', 'V'], 'Paste at the playhead'),
       k(['Double-click'], 'Edit a title or transition in the Inspector'),
       h('h3', {}, 'Editing'),
       k(['Ctrl D'], 'Split at playhead: everything, or only the selected clip (also Ctrl B)'), k(['Delete'], 'Ripple delete selection or In/Out range'),
